@@ -422,7 +422,7 @@ function checkSpanishMarkdownAccents(filePath, content) {
     .replace(/<[^>\n]*>/g, ' ');
   const words = prose.toLowerCase().match(/[a-z\u00e0-\u00ff]+/g) || [];
   if (words.length < 60) return [];
-  const markers = new Set(['que', 'para', 'con', 'por', 'los', 'las', 'del', 'una', 'como', 'pero', 'este', 'esta', 'sin', 'sobre', 'desde', 'cuando', 'donde', 'cada', 'todo', 'todos', 'entre', 'hasta', 'porque', 'debe', 'deben', 'ser', 'son', 'hay', 'muy']);
+  const markers = new Set(['que', 'para', 'con', 'por', 'los', 'las', 'del', 'una', 'como', 'pero', 'este', 'esta', 'estos', 'estas', 'sin', 'sobre', 'desde', 'cuando', 'donde', 'cada', 'todo', 'todos', 'toda', 'todas', 'entre', 'hasta', 'porque', 'segun', 'debe', 'deben', 'ser', 'son', 'hay', 'muy', 'ya', 'si', 'lo', 'le', 'se']);
   const density = words.filter((w) => markers.has(w)).length / words.length;
   if (density >= 0.07 && !/[\u00e1\u00e9\u00ed\u00f3\u00fa\u00c1\u00c9\u00cd\u00d3\u00da\u00f1\u00d1\u00fc\u00dc]/.test(content)) {
     return [{
@@ -449,6 +449,26 @@ function checkUnsafeTypographicChars(filePath, content) {
       ruleId: 'QA_UNSAFE_TYPOGRAPHIC_CHARS',
       ruleName: 'Terminal & Parser Character Safety',
       message: 'Smart quotes or UTF-8 BOM detected in code/config file; replace with ASCII quotes (" or \') to avoid parser/terminal failures.',
+      severity: 'WARNING',
+      file: filePath
+    }];
+  }
+  return [];
+}
+
+/**
+ * Detects arbitrary waitForTimeout() sleeps in Playwright/E2E test specs (adapted from @keber/qa-framework).
+ * @param {string} filePath
+ * @param {string} content
+ * @returns {PolicyIssue[]}
+ */
+function checkE2eArbitrarySleep(filePath, content) {
+  if (!/(?:\.(?:spec|e2e)\.[cm]?[jt]sx?$|(?:^|\/)(?:e2e|playwright)\/.*\.[cm]?[jt]sx?$)/i.test(filePath)) return [];
+  if (/\bwaitForTimeout\s*\(/.test(stripCommentsAndStrings(content)) || /\.waitForTimeout\s*\(/.test(content)) {
+    return [{
+      ruleId: 'QA_E2E_ARBITRARY_SLEEP',
+      ruleName: 'E2E Deterministic Wait Policy',
+      message: 'Arbitrary waitForTimeout() sleep detected in E2E spec; replace with deterministic locator/network assertions.',
       severity: 'WARNING',
       file: filePath
     }];
@@ -493,6 +513,7 @@ export function checkFilePolicy(filePath, content, options = {}) {
 
   issues.push(...checkSpanishMarkdownAccents(normalizedPath, content));
   issues.push(...checkUnsafeTypographicChars(normalizedPath, content));
+  issues.push(...checkE2eArbitrarySleep(normalizedPath, content));
 
   return issues;
 }
@@ -559,6 +580,16 @@ function runSelfTest() {
   const sourceMapIssues = checkFilePolicy('vite.config.ts', sourceMapCfg);
   const mdDocIssues = checkFilePolicy('README.md', mdDocCode);
   const normalTsIssues = checkFilePolicy('src/normal.ts', normalTsCode);
+  const strippedSpanishMd =
+    'Este documento describe como los usuarios deben configurar cada modulo del sistema para que todos los procesos funcionen sin errores cuando se ejecuta la validacion automatica sobre los formularios y las tablas del panel principal pero la documentacion debe conservar cada tilde porque de lo contrario los selectores fallan en produccion y generan falsos negativos en todas las pruebas automaticas que corren sobre cada ambiente de integracion continua.';
+  const validSpanishMd =
+    'Este documento describe cómo los usuarios deben configurar cada módulo del sistema para que todos los procesos funcionen sin errores cuando se ejecuta la validación automática sobre los formularios y las tablas del panel principal.';
+  const smartQuoteTs = `const msg = ${String.fromCharCode(0x201c)}hola${String.fromCharCode(0x201d)};`;
+  const e2eSleepSpec = `test('login', async ({ page }) => { await page.waitForTimeout(500); });`;
+  const spanishAccentIssues = checkFilePolicy('docs/spec.md', strippedSpanishMd);
+  const spanishValidIssues = checkFilePolicy('docs/spec.md', validSpanishMd);
+  const smartQuoteIssues = checkFilePolicy('src/config.ts', smartQuoteTs);
+  const e2eSleepIssues = checkFilePolicy('tests/e2e/login.spec.ts', e2eSleepSpec);
 
   let passed = true;
 
@@ -598,6 +629,23 @@ function runSelfTest() {
     passed = false;
   } else {
     console.log('CAUGHT KISS heuristics (deep nesting, >5 params, swallowed error).');
+  }
+
+  if (
+    !spanishAccentIssues.some(i => i.ruleId === 'QA_SPANISH_ACCENTS_STRIPPED') ||
+    spanishValidIssues.some(i => i.ruleId === 'QA_SPANISH_ACCENTS_STRIPPED') ||
+    !smartQuoteIssues.some(i => i.ruleId === 'QA_UNSAFE_TYPOGRAPHIC_CHARS') ||
+    !e2eSleepIssues.some(i => i.ruleId === 'QA_E2E_ARBITRARY_SLEEP')
+  ) {
+    console.error('FAILED: Did not enforce qa-framework accent/char/E2E rules.', {
+      spanishAccentIssues,
+      spanishValidIssues,
+      smartQuoteIssues,
+      e2eSleepIssues
+    });
+    passed = false;
+  } else {
+    console.log('CAUGHT qa-framework accent stripping, smart quotes, and E2E waitForTimeout.');
   }
 
   if (cleanIssues.length > 0 || docIssues.length > 0 || mdDocIssues.length > 0 || normalTsIssues.length > 0) {
