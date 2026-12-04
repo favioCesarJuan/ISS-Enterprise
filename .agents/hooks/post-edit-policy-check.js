@@ -407,6 +407,56 @@ function resolvePolicyTarget(ruleId, ctx) {
 }
 
 /**
+ * Detects Spanish Markdown files whose prose was stripped of orthographic accents (adapted from @keber/qa-framework).
+ * @param {string} filePath
+ * @param {string} content
+ * @returns {PolicyIssue[]}
+ */
+function checkSpanishMarkdownAccents(filePath, content) {
+  if (!filePath.toLowerCase().endsWith('.md')) return [];
+  const prose = content
+    .replace(/^---\n[\s\S]*?\n---/, ' ')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`\n]*`/g, ' ')
+    .replace(/\]\([^)]*\)/g, '] ')
+    .replace(/<[^>\n]*>/g, ' ');
+  const words = prose.toLowerCase().match(/[a-z\u00e0-\u00ff]+/g) || [];
+  if (words.length < 60) return [];
+  const markers = new Set(['que', 'para', 'con', 'por', 'los', 'las', 'del', 'una', 'como', 'pero', 'este', 'esta', 'sin', 'sobre', 'desde', 'cuando', 'donde', 'cada', 'todo', 'todos', 'entre', 'hasta', 'porque', 'debe', 'deben', 'ser', 'son', 'hay', 'muy']);
+  const density = words.filter((w) => markers.has(w)).length / words.length;
+  if (density >= 0.07 && !/[\u00e1\u00e9\u00ed\u00f3\u00fa\u00c1\u00c9\u00cd\u00d3\u00da\u00f1\u00d1\u00fc\u00dc]/.test(content)) {
+    return [{
+      ruleId: 'QA_SPANISH_ACCENTS_STRIPPED',
+      ruleName: 'Spanish Orthographic Accent Integrity',
+      message: 'Spanish Markdown prose contains >= 60 words with no accented characters; preserve tildes (a/e/i/o/u/n) to prevent UI/spec selector mismatches.',
+      severity: 'WARNING',
+      file: filePath
+    }];
+  }
+  return [];
+}
+
+/**
+ * Detects terminal/parser-unsafe typographic smart quotes and UTF-8 BOM in code/env files (adapted from @keber/qa-framework).
+ * @param {string} filePath
+ * @param {string} content
+ * @returns {PolicyIssue[]}
+ */
+function checkUnsafeTypographicChars(filePath, content) {
+  if (!/(?:\.(?:[cm]?[jt]s|tsx|jsx|sh|ps1|example)$|^\.env(?:\.|$))/i.test(path.basename(filePath))) return [];
+  if (/[\u201C\u201D\u2018\u2019\uFEFF]/.test(content)) {
+    return [{
+      ruleId: 'QA_UNSAFE_TYPOGRAPHIC_CHARS',
+      ruleName: 'Terminal & Parser Character Safety',
+      message: 'Smart quotes or UTF-8 BOM detected in code/config file; replace with ASCII quotes (" or \') to avoid parser/terminal failures.',
+      severity: 'WARNING',
+      file: filePath
+    }];
+  }
+  return [];
+}
+
+/**
  * Scans a file's content against policy rules and KISS simplicity heuristics.
  * @param {string} filePath
  * @param {string} content
@@ -440,6 +490,9 @@ export function checkFilePolicy(filePath, content, options = {}) {
   if (options.enableKiss !== false) {
     issues.push(...evaluateKissHeuristics(filePath, content, options));
   }
+
+  issues.push(...checkSpanishMarkdownAccents(normalizedPath, content));
+  issues.push(...checkUnsafeTypographicChars(normalizedPath, content));
 
   return issues;
 }

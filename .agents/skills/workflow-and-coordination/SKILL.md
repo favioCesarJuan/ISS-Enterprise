@@ -49,3 +49,11 @@ description: Multi-agent Bridge and Lower-Deck coordination, SDD Cold Review gat
     2. For every `FAIL`, explain the user/business risk in one plain, non-technical sentence.
     3. Propose the smallest minimal-diff fix and wait for explicit `Human / Product Owner` (`Captain`) approval before editing.
 - Consult `references/pre-launch-readiness-checklist.md` for the unified 10-point APP + 10-point WEB readiness ledger mapped to Bridge roles, alongside `.agents/skills/legal-and-compliance-guardrails/SKILL.md` for legal preflight.
+
+---
+
+## 4. E2E Test Stabilization & Assertion Polarity Protocol (Adapted from `@keber/qa-framework`)
+- **Assertion Polarity Rule**: Never invert or weaken a failing assertion to make a broken test pass when the application violates the specification. Mark `test.fail()` and file a defect instead.
+- **No Arbitrary Sleeps**: Never use `waitForTimeout()` as a stabilization fix; use deterministic state/locator/network assertions (`expect(locator).toBeVisible()`, `waitForResponse`).
+- **Official Suite as Verdict**: Ad-hoc standalone diagnostic scripts are input only, never a final verdict — confirm every reproduction and fix through the official test runner.
+- **DOM Pre-Inspection**: Inspect the live route, table headers, form fields, and validation messages before authoring new Playwright `.spec.ts` files.
