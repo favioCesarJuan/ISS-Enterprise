@@ -1,6 +1,6 @@
 {
   "name": "iss-enterprise",
-  "version": "2.1.0",
+  "version": "2.4.0",
   "description": "Intelligent Stack Scaffolding for Enterprise (ISS-Enterprise): Multi-stack governance & scaffolding CLI. Detects project archetypes, configures mixed model fleets, compacts skills, and deploys deterministic model hooks with standard, naval, and private local themes.",
   "main": "src/cli.js",
   "types": "./types/index.d.ts",
@@ -31,6 +31,7 @@
     "inspect": "node ./bin/iss.js inspect",
     "doctor": "node ./bin/iss.js doctor",
     "audit": "node ./bin/iss.js doctor",
+    "appstore": "node ./bin/iss.js app-store",
     "demo": "node ./examples/quickstart-demo.js",
     "test": "node ./test/suite.js",
     "typecheck": "tsc --noEmit"

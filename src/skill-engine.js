@@ -17,6 +17,8 @@ import { getHookLabel } from '../.agents/hooks/theme-loader.js';
 
 export const CANONICAL_DOMAINS = [
   'security-guardrails',
+  'legal-and-compliance-guardrails',
+  'app-store-compliance',
   'design-system-and-ui',
   'code-health-and-minimalism',
   'fullstack-architecture',
@@ -33,7 +35,7 @@ export const CANONICAL_DOMAINS = [
  * @returns {string[]} List of recommended canonical skills
  */
 export function recommendSkillsForArchetype(archetype, techStack = {}) {
-  const skills = ['security-guardrails', 'adversarial-meta-review'];
+  const skills = ['security-guardrails', 'legal-and-compliance-guardrails', 'adversarial-meta-review'];
 
   switch (archetype) {
     case 'DATA_PIPELINE_RAG':
@@ -45,6 +47,7 @@ export function recommendSkillsForArchetype(archetype, techStack = {}) {
 
     case 'CONTENT_SSG_PORTAL':
       skills.push('design-system-and-ui');
+      skills.push('modern-web-guidance');
       skills.push('code-health-and-minimalism');
       skills.push('workflow-and-coordination');
       break;
@@ -55,13 +58,25 @@ export function recommendSkillsForArchetype(archetype, techStack = {}) {
       skills.push('workflow-and-coordination');
       break;
 
-    case 'FULLSTACK_MONOREPO':
-    default:
+    case 'MOBILE_CROSS_PLATFORM':
       skills.push('design-system-and-ui');
       skills.push('code-health-and-minimalism');
       skills.push('fullstack-architecture');
       skills.push('workflow-and-coordination');
+      skills.push('app-store-compliance');
+      break;
+
+    case 'FULLSTACK_MONOREPO':
+    default:
+      skills.push('design-system-and-ui');
+      skills.push('modern-web-guidance');
+      skills.push('code-health-and-minimalism');
+      skills.push('fullstack-architecture');
+      skills.push('workflow-and-coordination');
       skills.push('skill-governance-lifecycle');
+      if (techStack?.hasMobileApp || techStack?.hasExpo || techStack?.hasFlutter || techStack?.hasCapacitor) {
+        skills.push('app-store-compliance');
+      }
       break;
   }
 
@@ -222,22 +237,28 @@ ${fusedDirectives}
 /**
  * Helper to classify a skill into one of the canonical pillars.
  */
-function classifySkillToDomain(name = '', content = '') {
+export function classifySkillToDomain(name = '', content = '') {
   const text = (name + ' ' + content).toLowerCase();
 
-  if (/security|semgrep|skillspector|vulnerability|audit|hardening|strix|auth/i.test(text)) {
+  if (/app[\s-]?store|play[\s-]?store|google[\s-]?play|privacyinfo|xcprivacy|storekit|testflight|eas[\s-]?(?:submit|build)|mobile[\s-]?(?:submission|review|iap)|bundleidentifier|usage[\s-]?description|account[\s-]?deletion/i.test(text)) {
+    return 'app-store-compliance';
+  }
+  if (/legal|gdpr|coppa|ccpa|hipaa|lgpd|dmca|can-spam|privacy|compliance|takedown|unsubscribe|nis2|ai-act/i.test(text)) {
+    return 'legal-and-compliance-guardrails';
+  }
+  if (/security|semgrep|skillspector|vulnerability|audit|hardening|strix|auth|rls|rate-limit|captcha|turnstile|webhook|sourcemap|https/i.test(text)) {
     return 'security-guardrails';
   }
-  if (/design|ui|ux|css|tailwind|style|apple|typography|color|contrast|a11y/i.test(text)) {
+  if (/design|ui|ux|css|tailwind|style|apple|typography|color|contrast|a11y|seo|sitemap|lighthouse|webp|avif/i.test(text)) {
     return 'design-system-and-ui';
   }
   if (/health|ponytail|minimal|clean|solid|dry|kiss|yagni|refactor|debt|smell/i.test(text)) {
     return 'code-health-and-minimalism';
   }
-  if (/rag|vector|python|pipeline|scraper|pandas|data|etl|ingest/i.test(text)) {
+  if (/\b(?:rag|vector|python|pipeline|scraper|pandas|data|etl|ingest)\b/i.test(text)) {
     return 'data-engineering-and-rag';
   }
-  if (/architecture|nest|next|monorepo|turbo|drizzle|orm|database/i.test(text)) {
+  if (/architecture|nest|next|monorepo|turbo|drizzle|orm|database|hosting|deploy|cdn|cache|scalab|monitor|uptime|backup|restore/i.test(text)) {
     return 'fullstack-architecture';
   }
   if (/lifecycle|governance|drift|contract|manifest|charter|vetting/i.test(text)) {

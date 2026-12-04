@@ -22,7 +22,7 @@ Evaluate every Vital Logic spec against these six constraints:
 1. **Objective**: What are you trying to do, articulated without jargon?
 2. **Current Baseline & Failure**: How is it done today, and what fails or is missing?
 3. **What Is New**: What specific mechanism or contract changes, and why will it succeed?
-4. **Risks & Failure Modes**: What breaks under offline state, malformed input, missing binaries, or concurrency?
+4. **Risks & Failure Modes**: What breaks under offline state, malformed input, missing binaries, or concurrency? For public/production surfaces, verify RLS/IDOR isolation, zero client secret/sourcemap exposure, webhook signature checks & timeouts, rate-limited cost endpoints (OWASP API4), no shared caching of private user data, and tested backup/restore paths.
 5. **Cost, Complexity, KISS & YAGNI**: Reject premature abstractions, unnecessary external dependencies, duplicated business/permission rules, and missing expected failure paths; prefer stdlib/existing helpers and fewer moving parts.
 6. **Verification Criteria**: What exact commands, tests, and exit checks falsify completion?
 

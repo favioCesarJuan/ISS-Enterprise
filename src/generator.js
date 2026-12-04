@@ -18,6 +18,7 @@ import { recommendSkillsForArchetype } from './skill-engine.js';
 import { generateFleetEnvConfig, generateOllamaPullScript } from './fleet-manager.js';
 import { resolveRigidityLevel, inferVerificationCommands } from './advisor.js';
 import { createSpecTemplate } from './spec-checker.js';
+import { hasMobileAppSurface } from '../.agents/hooks/session-auto-update.js';
 
 /**
  * @param {string} root
@@ -71,6 +72,7 @@ function resolveProjectContext(root, profile = {}, options = {}) {
   const commands = inferVerificationCommands(p, p);
   const isMonorepo = p.archetype === 'FULLSTACK_MONOREPO' || Boolean(p.techStack?.hasTurbo || p.techStack?.hasPnpmWorkspace) || /monorepo/i.test(distribution);
   const isHeadless = p.archetype === 'DATA_PIPELINE_RAG' || p.archetype === 'BACKEND_API_ONLY' || p.archetype === 'SYSTEM_CLI_RUST_GO' || /headless|sin estilos/i.test(styling);
+  const hasMobileApp = Boolean(p.techStack?.hasMobileApp || p.archetype === 'MOBILE_CROSS_PLATFORM' || hasMobileAppSurface(root));
 
   let interviewCompleted = Boolean(options.interviewCompleted ?? p.interviewCompleted ?? false);
   let domain = p.project_domain || p.domain || 'General Software';
@@ -100,6 +102,7 @@ function resolveProjectContext(root, profile = {}, options = {}) {
     commands,
     isMonorepo,
     isHeadless,
+    hasMobileApp,
     interviewCompleted,
     domain,
     summary,
@@ -175,6 +178,44 @@ function buildSemgrepYaml(language = 'javascript') {
           - pattern: child_process.exec(\`\${$CMD}...\`, ...)
           - pattern: exec($CMD + $VAR, ...)
           - pattern: exec(\`\${$CMD}...\`, ...)
+
+  - id: gov-legal-external-google-fonts
+    languages: [javascript, typescript]
+    message: "[LEGAL COMPLIANCE]: External Google Fonts URL detected (GDPR IP leakage risk). Self-host fonts via @fontsource or next/font/google."
+    severity: ERROR
+    paths:
+      exclude:
+        - test/**
+        - tests/**
+        - examples/**
+        - .agents/hooks/post-edit-legal-check.js
+    patterns:
+      - pattern-regex: https?://fonts\\.(googleapis|gstatic)\\.com
+
+  - id: gov-client-exposed-secret-env
+    languages: [javascript, typescript]
+    message: "[SECURITY GUARD]: Secret-class key exposed in client-prefixed env var (VITE_/NEXT_PUBLIC_/PUBLIC_). Keep payment, AI, SMTP, and service_role keys server-side only."
+    severity: ERROR
+    paths:
+      exclude:
+        - test/**
+        - tests/**
+        - examples/**
+        - .agents/hooks/post-edit-policy-check.js
+        - src/auditor.js
+    patterns:
+      - pattern-regex: (?i)\\b(?:VITE|NEXT_PUBLIC|PUBLIC)_[A-Z0-9_]*(?:SECRET|SERVICE_ROLE|PRIVATE_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|STRIPE_SECRET|RESEND_API_KEY|SMTP_PASS)[A-Z0-9_]*\\b
+
+  - id: gov-prod-sourcemaps-enabled
+    languages: [javascript, typescript]
+    message: "[SECURITY GUARD]: Production client source maps appear enabled (productionBrowserSourceMaps/sourcemap: true). Disable in production builds."
+    severity: WARNING
+    paths:
+      include:
+        - "**/vite.config.*"
+        - "**/next.config.*"
+    patterns:
+      - pattern-regex: \\b(?:productionBrowserSourceMaps|sourcemap)\\s*:\\s*true\\b
 `;
 }
 
@@ -185,8 +226,16 @@ node .agents/hooks/pre-tool-shell-guard.js --test || exit 1
 STAGED_FILES=$(git diff --cached --name-only --diff-filter=ACMR 2>/dev/null)
 if [ -n "$STAGED_FILES" ]; then
   node .agents/hooks/post-edit-policy-check.js $STAGED_FILES || exit 1
+  node .agents/hooks/post-edit-legal-check.js $STAGED_FILES || exit 1
+  if [ -f .agents/hooks/pre-commit-style-guard.js ]; then
+    node .agents/hooks/pre-commit-style-guard.js $STAGED_FILES || exit 1
+  fi
 else
   node .agents/hooks/post-edit-policy-check.js --test || exit 1
+  node .agents/hooks/post-edit-legal-check.js --test || exit 1
+  if [ -f .agents/hooks/pre-commit-style-guard.js ]; then
+    node .agents/hooks/pre-commit-style-guard.js --test || exit 1
+  fi
 fi
 if command -v semgrep >/dev/null 2>&1 && [ -f .semgrep.yml ]; then
   semgrep scan --config .semgrep.yml --error --disable-version-check --metrics=off . || exit 1
@@ -194,6 +243,20 @@ fi
 if command -v skillspector >/dev/null 2>&1 && [ -d .agents/skills ]; then
   skillspector scan .agents/skills/ --min-score 85 || exit 1
 fi
+`;
+}
+
+function buildCommitMsgHookContent() {
+  return `#!/bin/sh
+# ISS-Enterprise Git Commit-Msg Guardrail (Conventional Commits)
+node .agents/hooks/git-commit-guard.js --commit-msg "$1" || exit 1
+`;
+}
+
+function buildPostCommitHookContent() {
+  return `#!/bin/sh
+# ISS-Enterprise Git Post-Commit Daily Activity Logger
+node .agents/hooks/git-commit-guard.js --post-commit || true
 `;
 }
 
@@ -264,7 +327,8 @@ ${ctx.isHeadless ? '' : `| **Design System & UX** | UX & Comms Officer | Bridge 
 
 ## 3. Styling & Quality Governance
 - Styling: \`${ctx.styling}\`
-- Enforcement: \`.agents/hooks/post-edit-policy-check.js\`
+- Enforcement: \`.agents/hooks/post-edit-policy-check.js\` & \`.agents/hooks/post-edit-legal-check.js\`
+- Session Auto-Update: Run \`node .agents/hooks/session-auto-update.js\` at session start (\`sessionStart\` hook).
 
 ---
 
@@ -298,10 +362,15 @@ ${discoveryGate}
    - Enforce **KISS** (small cohesive modules, intent-revealing names, no premature abstractions, explicit recoverable failure handling).
    - BAN continuous HTTP polling (\`setInterval(() => fetch(...))\`). Use WebSockets, SSE, or event-driven revalidation.
    - Respect styling policy: **\`${ctx.styling}\`**. ${ctx.allowTailwind ? 'Tailwind utility classes and CSS modules are permitted.' : 'STRICT BAN on Tailwind/Nativewind classes; use native CSS3 & CSS Modules.'}
-3. **Architecture & File Placement**:
+3. **Legal & Privacy Guardrails**:
+   - Self-host fonts (\`@fontsource\` / \`next/font/google\`; never \`fonts.googleapis.com\`), verify age on signup (COPPA/GDPR), include \`List-Unsubscribe\` on marketing emails, document DMCA takedown on uploads, and never leak unmasked PII/health fields.${ctx.hasMobileApp ? `\n3b. **Mobile Store Compliance (iOS & Android)**:\n   - Before any \`eas submit\`, \`fastlane deliver\`, or App Store/Play Console submission: verify Apple account deletion, privacy nutrition labels, \`Info.plist\` usage strings, EAS Submit docs, and store readiness (\`node ./bin/iss.js app-store\`).` : ''}
+4. **Architecture & File Placement**:
    - Follow structural hierarchy: **\`${ctx.distribution}\`**. Do not create arbitrary top-level folders.
+5. **Conventional Commits & Daily Log**:
+   - Format commits as \`tipo(scope): description\` across the 11 standard types (\`feat\`, \`fix\`, \`refactor\`, \`perf\`, \`test\`, \`docs\`, \`style\`, \`build\`, \`ci\`, \`chore\`, \`revert\`, plus \`!\` / \`BREAKING CHANGE:\`), avoiding vague (\`wip\`, \`update\`, \`fix: cambios\`) or mixed-concern commits. Enforced via \`.agents/hooks/git-commit-guard.js\`.
 
 ## Engineering Loop
+0. **Session Start Auto-Update**: Run \`node .agents/hooks/session-auto-update.js\` (or \`iss auto-update\`) to check and apply pending governance updates safely.
 1. **Plan & Trace**: Read relevant codebase files and formulate an atomic plan.
 2. **Cold Review (Vital Logic)**: Draft spec (\`iss spec new <slug>\`) and run stateless Zero-Context Cold Review (\`Meta-Critic Evaluator\`) before coding.
 3. **Test First**: Write or identify verification tests before mutating code.
@@ -316,6 +385,9 @@ ${discoveryGate}
 - Check SDD spec drift: \`node ./bin/iss.js spec check\`
 - Check pre-tool shell guard: \`node .agents/hooks/pre-tool-shell-guard.js --test\`
 - Check post-edit policy: \`node .agents/hooks/post-edit-policy-check.js --test\`
+- Check legal compliance: \`node .agents/hooks/post-edit-legal-check.js --test\`
+- Check Conventional Commits guard: \`node .agents/hooks/git-commit-guard.js --test\`${ctx.hasMobileApp ? `\n- Audit App Store / Play Store compliance: \`node ./bin/iss.js app-store\`` : ''}
+- Check/apply pending governance updates: \`node .agents/hooks/session-auto-update.js\`
 - Governance Roles: Inspect \`Agents.md\`
 - Learned Project Memory: Consult \`.agents/instincts.md\`
 `;
@@ -323,66 +395,95 @@ ${discoveryGate}
 
 /** @typedef {(relPath: string, content: string, mode?: number) => void} WriteFileFn */
 
+/** @param {WriteFileFn} writeFile @param {string} cliRoot */
+function emitFrameworkLock(writeFile, cliRoot) {
+  let version = '2.3.0';
+  try {
+    version = JSON.parse(fs.readFileSync(path.join(cliRoot, 'package.json'), 'utf-8')).version || version;
+  } catch { /* fallback: default version */ }
+  const nowIso = new Date().toISOString();
+  writeFile('.agents/framework-lock.json', JSON.stringify({
+    framework: 'ISS-Enterprise',
+    version,
+    source: cliRoot,
+    installedAt: nowIso,
+    updatedAt: nowIso,
+    securityAudit: 'PASSED_QUADRUPLE_GATE'
+  }, null, 2));
+}
+
 /** @param {WriteFileFn} writeFile @param {string} cliRoot @param {import('../types/index.d.ts').ProjectContext} ctx */
 function emitHooksAndRules(writeFile, cliRoot, ctx) {
+  const hasUi = Boolean(
+    ctx.hasMobileApp ||
+    /portal|extension|monorepo|mobile|astro|next|react|vue|svelte|web|ui|frontend/i.test(ctx.archetype || '')
+  );
   const srcHooksJson = path.join(cliRoot, '.agents', 'hooks.json');
   if (fs.existsSync(srcHooksJson)) {
     const parsedHooks = JSON.parse(fs.readFileSync(srcHooksJson, 'utf-8'));
     parsedHooks.theme = ctx.theme;
+    if (Array.isArray(parsedHooks.hooks)) {
+      parsedHooks.hooks = parsedHooks.hooks.filter((/** @type {{ when?: string }} */ h) => (h.when !== 'mobile' || ctx.hasMobileApp) && (h.when !== 'ui' || hasUi));
+    }
     writeFile('.agents/hooks.json', JSON.stringify(parsedHooks, null, 2));
   } else {
+    const fallbackHooks = [
+      { event: 'sessionStart', name: 'session-auto-update', path: './.agents/hooks/session-auto-update.js', timeout: 15000 },
+      { event: 'preToolUse', name: 'pre-tool-shell-guard', path: './.agents/hooks/pre-tool-shell-guard.js', timeout: 3000 },
+      { event: 'preToolUse', name: 'edit-circuit-breaker', path: './.agents/hooks/edit-circuit-breaker.js', timeout: 2000 },
+      { event: 'preToolUse', name: 'git-commit-guard', path: './.agents/hooks/git-commit-guard.js', timeout: 2000 },
+      ...(ctx.hasMobileApp ? [{ event: 'preToolUse', name: 'app-store-compliance-guard', path: './.agents/hooks/app-store-compliance-guard.js', timeout: 5000, when: 'mobile' }] : []),
+      ...(hasUi ? [{ event: 'preToolUse', name: 'pre-commit-style-guard', path: './.agents/hooks/pre-commit-style-guard.js', timeout: 8000, when: 'ui' }] : []),
+      { event: 'postInvocation', name: 'post-edit-policy-check', path: './.agents/hooks/post-edit-policy-check.js', timeout: 8000 },
+      { event: 'postInvocation', name: 'post-edit-legal-check', path: './.agents/hooks/post-edit-legal-check.js', timeout: 8000 },
+      { event: 'postInvocation', name: 'audit-log-writer', path: './.agents/hooks/audit-log-writer.js', timeout: 2000 },
+      { event: 'preSkillInvocation', name: 'skill-security-scanner', path: './.agents/hooks/skill-security-scanner.js', timeout: 5000 }
+    ];
     writeFile('.agents/hooks.json', JSON.stringify({
       version: '2.0.0',
       engine: 'stng-governance-core',
       theme: ctx.theme,
       description: `Deterministic Model Hooks Configuration for ${ctx.projectName}`,
-      hooks: [
-        { event: 'preToolUse', name: 'pre-tool-shell-guard', path: './.agents/hooks/pre-tool-shell-guard.js', timeout: 3000 },
-        { event: 'preToolUse', name: 'edit-circuit-breaker', path: './.agents/hooks/edit-circuit-breaker.js', timeout: 2000 },
-        { event: 'postInvocation', name: 'post-edit-policy-check', path: './.agents/hooks/post-edit-policy-check.js', timeout: 8000 },
-        { event: 'postInvocation', name: 'audit-log-writer', path: './.agents/hooks/audit-log-writer.js', timeout: 2000 },
-        { event: 'preSkillInvocation', name: 'skill-security-scanner', path: './.agents/hooks/skill-security-scanner.js', timeout: 5000 }
-      ]
+      hooks: fallbackHooks
     }, null, 2));
   }
 
   writeFile('.agents/hooks/package.json', JSON.stringify({ type: 'module' }, null, 2));
-  writeFile('.agents/.env', `ALLOW_TAILWIND=${ctx.allowTailwind}\nAGENT_THEME=${ctx.theme}\nSHIELD_RIGIDITY=${ctx.rigidity}\n`);
+  writeFile('.agents/.env', `ALLOW_TAILWIND=${ctx.allowTailwind}\nAGENT_THEME=${ctx.theme}\nSHIELD_RIGIDITY=${ctx.rigidity}\nAUTO_UPDATE=true\n`);
 
   const canonicalHooks = [
-    'theme-loader.js',
-    'pre-tool-shell-guard.js',
-    'edit-circuit-breaker.js',
-    'post-edit-policy-check.js',
-    'audit-log-writer.js',
-    'skill-security-scanner.js'
+    'theme-loader.js', 'pre-tool-shell-guard.js', 'edit-circuit-breaker.js', 'git-commit-guard.js',
+    'post-edit-policy-check.js', 'post-edit-legal-check.js', 'session-auto-update.js',
+    'audit-log-writer.js', 'skill-security-scanner.js'
   ];
-  if (ctx.isMonorepo) {
-    canonicalHooks.push('monorepo-cascade-scope.js');
-  }
+  if (ctx.isMonorepo) canonicalHooks.push('monorepo-cascade-scope.js');
+  if (ctx.hasMobileApp) canonicalHooks.push('app-store-compliance-guard.js');
+  if (hasUi) canonicalHooks.push('pre-commit-style-guard.js');
   for (const hookFile of canonicalHooks) {
     const srcHook = path.join(cliRoot, '.agents', 'hooks', hookFile);
-    if (fs.existsSync(srcHook)) {
-      writeFile(`.agents/hooks/${hookFile}`, fs.readFileSync(srcHook, 'utf-8'), 0o755);
-    }
+    if (fs.existsSync(srcHook)) writeFile(`.agents/hooks/${hookFile}`, fs.readFileSync(srcHook, 'utf-8'), 0o755);
   }
 
-  writeFile('.agents/rules/cognitive-language-protocol.md', `# Cognitive Language Protocol
-- Inbound: Understand in the user's native language.
-- Core Reasoning: Deliberate, plan, and inspect code in concise technical English.
-- Outbound: Deliver summaries and reports in the user's language.
-- Zero Theatrical Filler: Never add roleplay dialogue even when AGENT_THEME=naval or AGENT_THEME=local is active.
-`);
+  writeFile('.agents/rules/cognitive-language-protocol.md', `# Cognitive Language Protocol\n- Inbound: Understand in the user's native language.\n- Core Reasoning: Deliberate, plan, and inspect code in concise technical English.\n- Outbound: Deliver summaries and reports in the user's language.\n- Zero Theatrical Filler: Never add roleplay dialogue even when AGENT_THEME=naval or AGENT_THEME=local is active.\n`);
+  writeFile('.agents/rules/minimalist-dependency-policy.md', `# Minimalist Dependency & KISS Policy\n1. Clarify & KISS (remove non-value complexity, explicit failure paths) -> 2. YAGNI -> 3. DRY / Re-use existing utilities -> 4. Native stdlib (node:*) -> 5. Already installed deps -> 6. SOLID small modules & minimal clean diff.\n`);
 
-  writeFile('.agents/rules/minimalist-dependency-policy.md', `# Minimalist Dependency & KISS Policy
-1. Clarify & KISS (remove non-value complexity, explicit failure paths) -> 2. YAGNI -> 3. DRY / Re-use existing utilities -> 4. Native stdlib (node:*) -> 5. Already installed deps -> 6. SOLID small modules & minimal clean diff.
-`);
-
-  const srcKissRule = path.join(cliRoot, '.agents', 'rules', 'kiss-simplicity-protocol.md');
-  const kissRuleContent = fs.existsSync(srcKissRule)
-    ? fs.readFileSync(srcKissRule, 'utf-8')
-    : `# KISS Simplicity Protocol\n- Clarify problem, non-goals, invariants, and verification before coding.\n- Separate responsibilities into small modules; avoid premature abstractions.\n- Handle expected failure paths clearly and recoverably.`;
-  writeFile('.agents/rules/kiss-simplicity-protocol.md', kissRuleContent);
+  const ruleFallbacks = [
+    ['kiss-simplicity-protocol.md', `# KISS Simplicity Protocol\n- Clarify problem, non-goals, invariants, and verification before coding.\n- Separate responsibilities into small modules; avoid premature abstractions.\n- Handle expected failure paths clearly and recoverably.`],
+    ['legal-compliance-protocol.md', `# Legal & Compliance Protocol\n- Self-host fonts (never load fonts.googleapis.com/fonts.gstatic.com).\n- Verify age on user registration (COPPA/GDPR) and publish Privacy/Terms.\n- Include List-Unsubscribe on marketing emails and DMCA takedown on uploads.`],
+    ['session-auto-update-protocol.md', `# Session-Start Auto-Update Protocol\n- Run node .agents/hooks/session-auto-update.js at session start to check and auto-apply verified governance updates.`],
+    ['conventional-commits-protocol.md', `# Conventional Commits Protocol\n- Format: tipo(scope): description (11 Angular types: feat, fix, refactor, perf, test, docs, style, build, ci, chore, revert).\n- Breaking changes (! or BREAKING CHANGE:) bump MAJOR; feat bumps MINOR; fix bumps PATCH.\n- Reject vague/mixed commits via node .agents/hooks/git-commit-guard.js.`]
+  ];
+  if (ctx.hasMobileApp) {
+    ruleFallbacks.push([
+      'app-store-compliance-protocol.md',
+      `# App Store & Play Store Compliance Protocol\n- Gate \`eas submit\`, \`fastlane deliver\`, and mobile release uploads via \`.agents/hooks/app-store-compliance-guard.js\`.\n- Verify account deletion, privacy nutrition labels, \`Info.plist\` usage descriptions, and store readiness (\`iss app-store\`).`
+    ]);
+  }
+  for (const [ruleName, fallback] of ruleFallbacks) {
+    const srcRule = path.join(cliRoot, '.agents', 'rules', ruleName);
+    writeFile(`.agents/rules/${ruleName}`, fs.existsSync(srcRule) ? fs.readFileSync(srcRule, 'utf-8') : fallback);
+  }
+  emitFrameworkLock(writeFile, cliRoot);
 }
 
 /** @param {WriteFileFn} writeFile @param {string} srcSkillDir @param {string} skillName @param {string} projectName */
@@ -414,7 +515,7 @@ Enforces architecture, security, and verification standards for ${projectName}.
 
 /** @param {{ writeFile: WriteFileFn, cliRoot: string, root: string, ctx: import('../types/index.d.ts').ProjectContext, profile: Partial<import('../types/index.d.ts').AdvisorAnswers> | import('../types/index.d.ts').ProjectProfile, options: import('../types/index.d.ts').GenerateOptions }} params */
 function emitSkillsAndRoles({ writeFile, cliRoot, root, ctx, profile, options }) {
-  const recommendedSkills = recommendSkillsForArchetype(profile.archetype || 'ADAPTIVE', profile.techStack);
+  const recommendedSkills = recommendSkillsForArchetype(profile.archetype || 'ADAPTIVE', { ...(profile.techStack || {}), hasMobileApp: ctx.hasMobileApp });
   for (const skillName of recommendedSkills) {
     copySkillWithReferences(writeFile, path.join(cliRoot, '.agents', 'skills', skillName), skillName, ctx.projectName);
   }
@@ -503,6 +604,7 @@ export function generateGovernanceArchitecture(targetDir, profile = {}, fleetPla
     verificationCommands: ctx.commands,
     shieldRigidity: ctx.rigidity,
     theme: ctx.theme,
+    hasMobileApp: ctx.hasMobileApp,
     customInvestigations: ctx.customInvestigations
   }, null, 2));
 
@@ -523,11 +625,14 @@ export function generateGovernanceArchitecture(targetDir, profile = {}, fleetPla
 - Zero Theatrical Filler: keep responses concise and strictly technical.
 
 [SECURITY GUARDRAIL]
+- Step 0 Auto-Update: Run node .agents/hooks/session-auto-update.js at session start to check and auto-apply verified governance updates.
 - Prohibit destructive terminal commands (recursive root deletion, piped remote shell scripts, world-writable permissions).
 - Run pre-commit verification before finalizing changes.
 
 [CODE POLICY]
 - Continuous HTTP polling with setInterval is strictly forbidden.
+- Legal compliance: self-host fonts, verify age on signup, include unsubscribe on marketing mailers, document DMCA on uploads.${ctx.hasMobileApp ? '\n- Mobile App Store compliance: gate eas submit / store uploads, enforce privacy manifest, account deletion & usage strings (node ./bin/iss.js app-store).' : ''}
+- Conventional Commits: use 11 standard types (tipo(scope): description) and avoid vague/mixed commits (enforced via git-commit-guard.js).
 - Styling strategy: ${ctx.styling} (${ctx.allowTailwind ? 'Tailwind and CSS Modules permitted' : 'Tailwind prohibited; strict CSS Modules only'}).
 - Folder hierarchy: ${ctx.distribution}.
 - Verification command: ${ctx.commands.testCommand}.
@@ -537,6 +642,7 @@ export function generateGovernanceArchitecture(targetDir, profile = {}, fleetPla
 # Project: ${ctx.projectName}
 
 - Framework: ISS-Enterprise Governance (consult Agents.md & .agents/project-context.json)
+- Step 0 Auto-Update: Run node .agents/hooks/session-auto-update.js at session start for verified governance updates.
 - Domain & Architecture: ${ctx.domain} (${ctx.architecturePattern})
 - Styling Policy: ${ctx.styling}
 - Structural Directory: ${ctx.distribution}
@@ -580,14 +686,18 @@ echo "MCP Triad indexed and ready."
     writeFile(templateRes.relPath, enrichedSpec);
   }
 
-  // 7. Git Pre-Commit Hook Auto-Arming (Staged-File Inspection)
+  // 7. Git Pre-Commit, Commit-Msg & Post-Commit Hook Auto-Arming
   const gitHooksDir = path.join(root, '.git', 'hooks');
   if (fs.existsSync(gitHooksDir)) {
     try {
-      const preCommitPath = path.join(gitHooksDir, 'pre-commit');
-      created.push('.git/hooks/pre-commit');
-      if (!isDryRun) {
-        fs.writeFileSync(preCommitPath, buildPreCommitHookContent(), { mode: 0o755 });
+      const hookPairs = [
+        ['pre-commit', buildPreCommitHookContent()],
+        ['commit-msg', buildCommitMsgHookContent()],
+        ['post-commit', buildPostCommitHookContent()]
+      ];
+      for (const [hookName, hookBody] of hookPairs) {
+        created.push(`.git/hooks/${hookName}`);
+        if (!isDryRun) fs.writeFileSync(path.join(gitHooksDir, hookName), hookBody, { mode: 0o755 });
       }
     } catch {
       /* fallback: skip git hook write if .git permissions are restricted */

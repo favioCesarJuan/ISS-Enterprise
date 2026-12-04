@@ -48,6 +48,9 @@ export interface TechStackFlags {
   hasAstro: boolean;
   hasVite: boolean;
   hasFlutter: boolean;
+  hasCapacitor: boolean;
+  hasMobileApp: boolean;
+  hasTauri: boolean;
   hasPython: boolean;
   hasFastApi: boolean;
   hasDjango: boolean;
@@ -70,6 +73,7 @@ export interface ProjectProfile {
   techStack?: Partial<TechStackFlags>;
   stylingStrategy?: string;
   detectedFrameworks?: string[];
+  mobileTargets?: string[];
 }
 
 export interface VerificationCommands {
@@ -159,6 +163,7 @@ export interface ProjectContext {
   commands: VerificationCommands;
   isMonorepo: boolean;
   isHeadless: boolean;
+  hasMobileApp: boolean;
   interviewCompleted: boolean;
   domain: string;
   summary: string;
@@ -322,7 +327,55 @@ export interface CreateSpecResult {
   content: string;
 }
 
-export type AuditOptions = SpecAuditOptions;
+export type AuditOptions = SpecAuditOptions & {
+  strictAppStore?: boolean;
+};
+
+export interface MobileAppTarget {
+  relPath: string;
+  absPath: string;
+  framework: string;
+  platforms: Array<'ios' | 'android'>;
+  hasNativeIos: boolean;
+  hasNativeAndroid: boolean;
+  hasExpoConfig: boolean;
+}
+
+export interface AppStoreFinding {
+  ruleId: string;
+  platform: string;
+  guideline: string;
+  severity: string;
+  target: string;
+  file: string;
+  message: string;
+  fix: string;
+}
+
+export interface UpstreamPlaybookInfo {
+  installed: boolean;
+  rootDir: string | null;
+  guardPath: string | null;
+  version: string | null;
+  license: string;
+}
+
+export interface AppStoreAuditReport {
+  targetDir: string;
+  mobileSurfaceDetected: boolean;
+  targets: MobileAppTarget[];
+  desktopMacosTargets: string[];
+  ok: boolean;
+  criticalCount: number;
+  highCount: number;
+  warningCount: number;
+  issues: AppStoreFinding[];
+  passed: string[];
+  warnings: string[];
+  failures: string[];
+  upstreamPlaybook: UpstreamPlaybookInfo;
+  deepResults: Array<{ target: string; status: number; critical: number; high: number; medium: number; verdictLine: string }>;
+}
 
 export interface AuditReport {
   targetDir: string;
@@ -330,6 +383,56 @@ export interface AuditReport {
   warnings: string[];
   failures: string[];
   ok: boolean;
+}
+
+export interface LegalRule {
+  id: string;
+  name: string;
+  category: string;
+  message: string;
+  severity: string;
+}
+
+export interface LegalViolation {
+  ruleId: string;
+  ruleName: string;
+  category: string;
+  message: string;
+  severity: string;
+  file: string;
+}
+
+export interface LegalAuditReport {
+  targetDir: string;
+  appSurfaceDetected: boolean;
+  filesScanned: number;
+  ok: boolean;
+  issues: LegalViolation[];
+  passed: string[];
+  warnings: string[];
+  failures: string[];
+}
+
+export interface AutoUpdateOptions {
+  checkOnly?: boolean;
+  force?: boolean;
+  source?: string | null;
+  cooldownMs?: number;
+  quiet?: boolean;
+  framework?: string;
+}
+
+export interface AutoUpdateResult {
+  status: string;
+  framework: string;
+  currentVersion: string;
+  upstreamVersion: string | null;
+  source: string | null;
+  updated: boolean;
+  backupDir?: string;
+  reason?: string;
+  error?: string;
+  missingHooks?: string[];
 }
 
 export interface GenerateOptions {

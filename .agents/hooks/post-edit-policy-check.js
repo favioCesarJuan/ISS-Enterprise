@@ -40,6 +40,20 @@ export const POLICY_RULES = [
     regex: /console\.log\s*\(/,
     message: 'Raw console.log left in domain code. Use structured logger or remove before completing.',
     severity: 'WARNING'
+  },
+  {
+    id: 'NO_CLIENT_SECRET_ENV',
+    name: 'Client Bundle Secret Isolation',
+    regex: /\b(?:VITE|NEXT_PUBLIC|PUBLIC)_[A-Z0-9_]*(?:SECRET|SERVICE_ROLE|PRIVATE_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|STRIPE_SECRET|RESEND_API_KEY|SMTP_PASS)[A-Z0-9_]*\b/i,
+    message: 'Secret-class credential exposed in client-prefixed env var (VITE_/NEXT_PUBLIC_/PUBLIC_). Keep payment, AI, SMTP, and service_role keys server-side only.',
+    severity: 'ERROR'
+  },
+  {
+    id: 'NO_PROD_SOURCEMAPS',
+    name: 'Disable Production Client Source Maps',
+    regex: /\b(?:productionBrowserSourceMaps|sourcemap)\s*:\s*true\b/,
+    message: 'Production client source maps appear enabled in bundler config. Set sourcemap/productionBrowserSourceMaps to false before shipping.',
+    severity: 'WARNING'
   }
 ];
 
@@ -89,6 +103,10 @@ const CODE_EXTENSIONS = new Set([
   '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx',
   '.py', '.go', '.rs', '.java', '.cs', '.kt', '.rb', '.php'
 ]);
+
+const CLIENT_CODE_EXTENSIONS = new Set([...CODE_EXTENSIONS, '.astro', '.vue', '.svelte']);
+const BUNDLER_CONFIG_REGEX = /(?:^|\/)(?:vite|next)\.config\.[cm]?[jt]s$/i;
+const ENV_FILE_REGEX = /^\.env(?:\.|$)/i;
 
 const CLI_CONSOLE_EXEMPT_REGEX = /(?:^|\/)(?:bin|examples|scripts|\.agents\/hooks)\/|(?:^|\/)(?:cli|themes|auditor)\.js$/i;
 
@@ -368,6 +386,27 @@ export function evaluateKissHeuristics(filePath, content = '', options = {}) {
 }
 
 /**
+ * Resolves the scannable text for a rule, or null if the rule does not apply to filePath.
+ * @param {string} ruleId
+ * @param {{ normalizedPath: string, content: string, stripped: string, allowTailwind: boolean, isCliEntrypoint: boolean }} ctx
+ * @returns {string | null}
+ */
+function resolvePolicyTarget(ruleId, ctx) {
+  if (ruleId === 'NO_TAILWIND_IMPORT') return ctx.allowTailwind ? null : ctx.content;
+  if (ruleId === 'NO_RAW_CONSOLE_LOG_PRODUCTION') return ctx.isCliEntrypoint ? null : ctx.stripped;
+  if (ruleId === 'NO_CLIENT_SECRET_ENV') {
+    const isEnv = ENV_FILE_REGEX.test(path.basename(ctx.normalizedPath));
+    const ext = path.extname(ctx.normalizedPath).toLowerCase();
+    if (!isEnv && !CLIENT_CODE_EXTENSIONS.has(ext)) return null;
+    return isEnv ? ctx.content.replace(/^\s*#.*$/gm, '') : ctx.stripped;
+  }
+  if (ruleId === 'NO_PROD_SOURCEMAPS') {
+    return BUNDLER_CONFIG_REGEX.test(ctx.normalizedPath) ? ctx.stripped : null;
+  }
+  return ctx.stripped;
+}
+
+/**
  * Scans a file's content against policy rules and KISS simplicity heuristics.
  * @param {string} filePath
  * @param {string} content
@@ -382,24 +421,20 @@ export function checkFilePolicy(filePath, content, options = {}) {
   const normalizedPath = String(filePath || '').replace(/\\/g, '/');
   const stripped = stripCommentsAndStrings(content);
   const isCliEntrypoint = CLI_CONSOLE_EXEMPT_REGEX.test(normalizedPath) && options.strictConsoleLog !== true;
+  const ctx = { normalizedPath, content, stripped, allowTailwind, isCliEntrypoint };
 
   for (const rule of POLICY_RULES) {
-    if (rule.id === 'NO_TAILWIND_IMPORT' && allowTailwind) {
+    const targetText = resolvePolicyTarget(rule.id, ctx);
+    if (targetText === null || !rule.regex.test(targetText)) {
       continue;
     }
-    if (rule.id === 'NO_RAW_CONSOLE_LOG_PRODUCTION' && isCliEntrypoint) {
-      continue;
-    }
-    const targetText = rule.id === 'NO_TAILWIND_IMPORT' ? content : stripped;
-    if (rule.regex.test(targetText)) {
-      issues.push({
-        ruleId: rule.id,
-        ruleName: rule.name,
-        message: rule.message,
-        severity: rigidity === 'fast-track' && rule.severity === 'ERROR' ? 'WARNING' : rule.severity,
-        file: filePath
-      });
-    }
+    issues.push({
+      ruleId: rule.id,
+      ruleName: rule.name,
+      message: rule.message,
+      severity: rigidity === 'fast-track' && rule.severity === 'ERROR' ? 'WARNING' : rule.severity,
+      file: filePath
+    });
   }
 
   if (options.enableKiss !== false) {
@@ -455,11 +490,22 @@ function runSelfTest() {
     export const doc = \`BAN continuous polling: setInterval(() => fetch('/x'), 1000)\`;
   `;
 
+  const clientSecretCode = `const k = import.meta.env.VITE_OPENAI_API_KEY;`;
+  const envSecretCode = `NEXT_PUBLIC_SUPABASE_SERVICE_ROLE_KEY=abc\n`;
+  const sourceMapCfg = `export default { build: { sourcemap: true } };`;
+  const mdDocCode = `Never expose VITE_OPENAI_API_KEY in browser env.`;
+  const normalTsCode = `const cfg = { sourcemap: true };`;
+
   const pollIssues = checkFilePolicy('poll.ts', dirtyPollingCode);
   const tailwindIssues = checkFilePolicy('tw.tsx', tailwindCode);
   const kissIssues = checkFilePolicy('complex.ts', kissViolationCode);
   const cleanIssues = checkFilePolicy('clean.tsx', cleanCode);
   const docIssues = checkFilePolicy('generator.js', docTemplateCode);
+  const secretCodeIssues = checkFilePolicy('src/client.ts', clientSecretCode);
+  const secretEnvIssues = checkFilePolicy('.env', envSecretCode);
+  const sourceMapIssues = checkFilePolicy('vite.config.ts', sourceMapCfg);
+  const mdDocIssues = checkFilePolicy('README.md', mdDocCode);
+  const normalTsIssues = checkFilePolicy('src/normal.ts', normalTsCode);
 
   let passed = true;
 
@@ -477,6 +523,20 @@ function runSelfTest() {
     console.log('CAUGHT forbidden Tailwind import.');
   }
 
+  const hasClientSecretCode = secretCodeIssues.some(i => i.ruleId === 'NO_CLIENT_SECRET_ENV' && i.severity === 'ERROR');
+  const hasClientSecretEnv = secretEnvIssues.some(i => i.ruleId === 'NO_CLIENT_SECRET_ENV' && i.severity === 'ERROR');
+  const hasSourceMapWarn = sourceMapIssues.some(i => i.ruleId === 'NO_PROD_SOURCEMAPS' && i.severity === 'WARNING');
+  if (!hasClientSecretCode || !hasClientSecretEnv || !hasSourceMapWarn) {
+    console.error('FAILED: Did not catch client secret env or prod sourcemap rule.', {
+      secretCodeIssues,
+      secretEnvIssues,
+      sourceMapIssues
+    });
+    passed = false;
+  } else {
+    console.log('CAUGHT client secret env and production sourcemap exposure.');
+  }
+
   const hasKissNesting = kissIssues.some(i => i.ruleId === 'KISS_DEEP_NESTING');
   const hasKissParams = kissIssues.some(i => i.ruleId === 'KISS_EXCESSIVE_PARAMS');
   const hasKissCatch = kissIssues.some(i => i.ruleId === 'KISS_SWALLOWED_ERROR');
@@ -487,8 +547,13 @@ function runSelfTest() {
     console.log('CAUGHT KISS heuristics (deep nesting, >5 params, swallowed error).');
   }
 
-  if (cleanIssues.length > 0 || docIssues.length > 0) {
-    console.error('FAILED: False positives on clean or template-doc code:', [...cleanIssues, ...docIssues]);
+  if (cleanIssues.length > 0 || docIssues.length > 0 || mdDocIssues.length > 0 || normalTsIssues.length > 0) {
+    console.error('FAILED: False positives on clean, markdown, or non-config code:', [
+      ...cleanIssues,
+      ...docIssues,
+      ...mdDocIssues,
+      ...normalTsIssues
+    ]);
     passed = false;
   } else {
     console.log('CLEAN code passed with 0 policy issues.');

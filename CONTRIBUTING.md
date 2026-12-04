@@ -40,12 +40,20 @@ Before submitting any Pull Request:
 
 ## Commit Convention
 
-We follow [Conventional Commits](https://www.conventionalcommits.org/):
-- `feat:` A new capability, role mapping, or stack signature.
-- `fix:` Bug fixes, edge-case handling, or test repairs.
-- `docs:` Documentation improvements or bilingual parity updates.
-- `refactor:` Clean structural improvements preserving behavior.
+We follow [Conventional Commits](https://www.conventionalcommits.org/) (`tipo(scope): description`, enforced deterministically with zero runtime deps via `.agents/hooks/git-commit-guard.js` and optional `commitlint` / `semantic-release` / `release-please` compatibility):
+- `feat:` New feature or capability (`MINOR` SemVer bump; `feat(api)!:` or `BREAKING CHANGE:` footer bumps `MAJOR`).
+- `fix:` Bug fix (`PATCH` SemVer bump).
+- `refactor:` Code restructure preserving behavior.
+- `perf:` Performance improvement.
 - `test:` Adding or updating verification suites.
+- `docs:` Documentation improvements or bilingual parity updates.
+- `style:` Code formatting, whitespace, or semicolons (**NOT** CSS/UI changes).
+- `build:` Dependencies, bundler configuration, or build scripts.
+- `ci:` CI/CD pipelines (GitHub Actions, GitLab CI).
+- `chore:` Routine maintenance outside the categories above.
+- `revert:` Reverts a previous commit.
+
+Keep commits atomic (never mix `feat`, `fix`, and `refactor` in one commit) and avoid vague messages (`"fix: cambios"`, `"update"`, `"wip"`). Git `post-commit` appends daily commit summaries to `.agents/daily-log/YYYY-MM-DD.md`.
 
 ---
 

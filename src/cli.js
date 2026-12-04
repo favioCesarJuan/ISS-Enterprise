@@ -26,6 +26,9 @@ import { runGovernanceAudit, printAuditReport } from './auditor.js';
 import { runFrameworkUpdate } from './updater.js';
 import { resolveTheme, printCrewThemeNotice, getHookLabel, getZoneName } from './themes.js';
 import { createSpecTemplate, auditSpecDrift } from './spec-checker.js';
+import { auditProjectLegalCompliance } from '../.agents/hooks/post-edit-legal-check.js';
+import { checkAndAutoUpdate } from '../.agents/hooks/session-auto-update.js';
+import { auditAppStoreCompliance, initReadinessTemplate, installUpstreamPlaybook } from '../.agents/hooks/app-store-compliance-guard.js';
 
 // ANSI terminal color helpers
 const c = {
@@ -100,12 +103,28 @@ export async function runCLI(args = []) {
     case 'update':
       await handleUpdate(args.slice(1));
       break;
+    case 'auto-update':
+      await handleAutoUpdate(args.slice(1));
+      break;
     case 'advise':
     case 'advisor':
       await handleAdvise(args.slice(1));
       break;
     case 'spec':
       await handleSpec(args.slice(1));
+      break;
+    case 'legal':
+    case 'compliance':
+      await handleLegal(args.slice(1));
+      break;
+    case 'app-store':
+    case 'appstore':
+    case 'store-check':
+      await handleAppStore(args.slice(1));
+      break;
+    case 'commit-check':
+    case 'commit':
+      handleCommitCheck(args.slice(1));
       break;
     case 'theme':
       handleTheme(args.slice(1));
@@ -148,6 +167,9 @@ async function handleInspect(args) {
   console.log(`${c.bold}Archetype:${c.reset}     ${c.gold}${profile.archetype}${c.reset}`);
   console.log(`${c.bold}Summary:${c.reset}       ${profile.summary}`);
   console.log(`${c.bold}Styling Mode:${c.reset}  ${c.magenta}${profile.stylingStrategy}${c.reset}`);
+  if (Array.isArray(profile.mobileTargets) && profile.mobileTargets.length > 0) {
+    console.log(`${c.bold}Mobile Targets:${c.reset} ${c.cyan}${profile.mobileTargets.join(', ')}${c.reset}`);
+  }
   
   console.log(`\n${c.bold}📦 Detected Technologies:${c.reset}`);
   const activeTech = Object.entries(profile.techStack || {})
@@ -615,6 +637,123 @@ async function handleSpec(args) {
 }
 
 /**
+ * Handler for `iss legal [dir] [--json] [--no-exit]`.
+ * @param {string[]} args
+ */
+async function handleLegal(args) {
+  const isJson = args.includes('--json');
+  const targetDir = args.find(a => !a.startsWith('-')) || process.cwd();
+  const report = auditProjectLegalCompliance(targetDir);
+
+  if (isJson) {
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    console.log(`\n${c.bold}${c.gold}⚖️  ISS-ENTERPRISE LEGAL & COMPLIANCE PREFLIGHT${c.reset}`);
+    console.log(`${c.dim}Target: ${report.targetDir} (Files scanned: ${report.filesScanned})${c.reset}`);
+    console.log('----------------------------------------------------');
+    for (const msg of report.passed) console.log(`  \x1b[32m✔ [OK]\x1b[0m ${msg}`);
+    for (const msg of report.warnings) console.log(`  \x1b[33m▲ [WARN]\x1b[0m ${msg}`);
+    for (const msg of report.failures) console.log(`  \x1b[31m✖ [FAIL]\x1b[0m ${msg}`);
+    console.log('----------------------------------------------------\n');
+  }
+
+  if (!report.ok && !args.includes('--no-exit')) {
+    process.exitCode = 1;
+  }
+  return report;
+}
+
+/**
+ * Handler for `iss app-store [dir] [--deep] [--init-readiness] [--force] [--install-playbook] [--json] [--no-exit]`.
+ * @param {string[]} args
+ */
+async function handleAppStore(args) {
+  const isJson = args.includes('--json');
+  const noExit = args.includes('--no-exit');
+  const targetDir = args.find(a => !a.startsWith('-')) || process.cwd();
+
+  if (args.includes('--install-playbook')) {
+    const res = installUpstreamPlaybook();
+    if (isJson) console.log(JSON.stringify(res, null, 2));
+    else if (res.installed) console.log(`  \x1b[32m✔ [OK]\x1b[0m External ORA-2.3 playbook installed at ${res.path} (${res.version || 'upstream'})`);
+    else console.log(`  \x1b[31m✖ [FAIL]\x1b[0m Playbook install failed: ${res.reason}`);
+    if (!res.installed && !noExit) process.exitCode = 1;
+    return res;
+  }
+
+  if (args.includes('--init-readiness')) {
+    const res = initReadinessTemplate(targetDir, { force: args.includes('--force') });
+    if (isJson) console.log(JSON.stringify(res, null, 2));
+    else if (res.created) console.log(`  \x1b[32m✔ [OK]\x1b[0m Created readiness checklist at ${res.path}`);
+    else console.log(`  \x1b[33m▲ [WARN]\x1b[0m ${res.reason || 'Readiness file already exists'} (${res.path})`);
+    return res;
+  }
+
+  const report = auditAppStoreCompliance(targetDir, { deep: args.includes('--deep') });
+  if (isJson) {
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    console.log(`\n${c.bold}${c.gold}📱 ISS-ENTERPRISE APP STORE & PLAY STORE COMPLIANCE${c.reset}`);
+    console.log(`${c.dim}Target: ${report.targetDir} | Mobile Surface: ${report.mobileSurfaceDetected ? 'Yes' : 'No'}${c.reset}`);
+    if (report.upstreamPlaybook?.installed) {
+      console.log(`${c.dim}External Playbook (ORA-2.3): ${report.upstreamPlaybook.rootDir}${c.reset}`);
+    }
+    console.log('----------------------------------------------------');
+    for (const msg of report.passed) console.log(`  \x1b[32m✔ [OK]\x1b[0m ${msg}`);
+    for (const msg of report.warnings) console.log(`  \x1b[33m▲ [WARN]\x1b[0m ${msg}`);
+    for (const msg of report.failures) console.log(`  \x1b[31m✖ [FAIL]\x1b[0m ${msg}`);
+    console.log('----------------------------------------------------\n');
+  }
+  if (!report.ok && !noExit) process.exitCode = 1;
+  return report;
+}
+
+/**
+ * Handler for `iss auto-update [dir] [--check] [--force] [--json] [--source=...]`.
+ * @param {string[]} args
+ */
+async function handleAutoUpdate(args) {
+  const checkOnly = args.includes('--check');
+  const force = args.includes('--force');
+  const isJson = args.includes('--json');
+  const srcArg = args.find(a => a.startsWith('--source='));
+  const source = srcArg ? srcArg.slice('--source='.length) : undefined;
+  const targetDir = args.find(a => !a.startsWith('-')) || process.cwd();
+  const res = checkAndAutoUpdate(targetDir, { checkOnly, force, source });
+
+  if (isJson) {
+    console.log(JSON.stringify(res, null, 2));
+  } else {
+    console.log(`\n${c.bold}${c.gold}🔄 ISS-ENTERPRISE SESSION AUTO-UPDATE${c.reset}`);
+    console.log(`${c.dim}Target: ${path.resolve(targetDir)} | Status: ${res.status}${c.reset}`);
+    console.log(`  Framework: ${res.framework} | Current: v${res.currentVersion}${res.upstreamVersion ? ` | Upstream: v${res.upstreamVersion}` : ''}`);
+    if (res.source) console.log(`  Source: ${res.source}`);
+    if (res.error) console.error(`  ${c.red}Error: ${res.error}${c.reset}`);
+  }
+
+  if (res.status === 'blocked' || res.status === 'rollback') {
+    process.exitCode = 1;
+  }
+  return res;
+}
+
+/**
+ * Handler for `iss commit-check [--test | --message "..." | --commit-msg <file> | --post-commit]`.
+ * @param {string[]} args
+ */
+function handleCommitCheck(args = []) {
+  const localGuard = path.join(process.cwd(), '.agents', 'hooks', 'git-commit-guard.js');
+  const bundledGuard = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../.agents/hooks/git-commit-guard.js');
+  const guardPath = fs.existsSync(localGuard) ? localGuard : bundledGuard;
+  const guardArgs = args.length > 0 ? args : ['--test'];
+  try {
+    execFileSync(process.execPath, [guardPath, ...guardArgs], { stdio: 'inherit', cwd: process.cwd() });
+  } catch {
+    process.exitCode = 1;
+  }
+}
+
+/**
  * Handler for `iss help`
  */
 function handleHelp() {
@@ -634,7 +773,11 @@ ${c.bold}COMMANDS:${c.reset}
   ${c.green}mcps${c.reset} [dir|warmup]       Configure or warm up the Indispensable MCP Triad
   ${c.green}advise${c.reset} [dir] [--yes]    Lifecycle-aware advisor (Greenfield / Active / Maintenance)
   ${c.green}spec${c.reset} new|check [dir]    Create SDD specs or audit spec-to-code drift
+  ${c.green}legal${c.reset} [dir] [--json]    Audit GDPR fonts, COPPA, CAN-SPAM, DMCA & PII guardrails
+  ${c.green}app-store${c.reset} [dir] [--deep] Audit iOS App Store & Google Play compliance readiness
+  ${c.green}commit-check${c.reset} [args]     Validate Conventional Commits (--test | --message "..." | --commit-msg)
   ${c.green}update${c.reset} [dir] [--check]  Consulted framework updater with Quadruple Security Gate
+  ${c.green}auto-update${c.reset} [dir] [--check] [--force] Check and auto-apply verified updates on session start
   ${c.green}help${c.reset}                    Display this CLI reference
 
 ${c.bold}OPTIONS:${c.reset}

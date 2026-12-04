@@ -44,3 +44,41 @@ rules:
     severity: ERROR
     patterns:
       - pattern-regex: (?i)(ai_key|api_key|secret_key|private_key|auth_token)\s*[:=]\s*['"][a-zA-Z0-9_\-]{20,}['"]
+
+  - id: gov-legal-external-google-fonts
+    languages: [javascript, typescript]
+    message: "[LEGAL COMPLIANCE]: External Google Fonts URL detected (GDPR IP leakage risk). Self-host fonts via @fontsource or next/font/google."
+    severity: ERROR
+    paths:
+      exclude:
+        - test/**
+        - tests/**
+        - examples/**
+        - .agents/hooks/post-edit-legal-check.js
+    patterns:
+      - pattern-regex: https?://fonts\.(googleapis|gstatic)\.com
+
+  - id: gov-client-exposed-secret-env
+    languages: [javascript, typescript]
+    message: "[SECURITY GUARD]: Secret-class key exposed in client-prefixed env var (VITE_/NEXT_PUBLIC_/PUBLIC_). Keep payment, AI, SMTP, and service_role keys server-side only."
+    severity: ERROR
+    paths:
+      exclude:
+        - test/**
+        - tests/**
+        - examples/**
+        - .agents/hooks/post-edit-policy-check.js
+        - src/auditor.js
+    patterns:
+      - pattern-regex: (?i)\b(?:VITE|NEXT_PUBLIC|PUBLIC)_[A-Z0-9_]*(?:SECRET|SERVICE_ROLE|PRIVATE_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|STRIPE_SECRET|RESEND_API_KEY|SMTP_PASS)[A-Z0-9_]*\b
+
+  - id: gov-prod-sourcemaps-enabled
+    languages: [javascript, typescript]
+    message: "[SECURITY GUARD]: Production client source maps appear enabled (productionBrowserSourceMaps/sourcemap: true). Disable in production builds."
+    severity: WARNING
+    paths:
+      include:
+        - "**/vite.config.*"
+        - "**/next.config.*"
+    patterns:
+      - pattern-regex: \b(?:productionBrowserSourceMaps|sourcemap)\s*:\s*true\b

@@ -72,6 +72,7 @@ build/
 .agents/audit_log.json
 .agents/audit_log.md
 .agents/.circuit_state.json
+.agents/.update_check_state.json
 `);
 
   // 2. Topology Scaffolding

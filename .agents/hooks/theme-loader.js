@@ -126,11 +126,15 @@ export const PUBLIC_THEMES = {
     labels: {
       guard: '[SECURITY GUARD]',
       policy: '[POLICY CHECK]',
+      legal: '[LEGAL COMPLIANCE]',
+      appstore: '[APP-STORE GUARD]',
       scanner: '[SKILL SECURITY SCANNER]',
       circuit: '[CIRCUIT BREAKER]',
+      commit: '[COMMIT GUARD]',
       cascade: '[CASCADE SCOPE]',
       audit: '[AUDIT LOG]',
       cve: '[NODE CVE CHECK]',
+      updater: '[AUTO-UPDATE]',
       sim: '[SIMULATION SANDBOX]'
     },
     defaults: {
@@ -149,11 +153,15 @@ export const PUBLIC_THEMES = {
     labels: {
       guard: '[SECURITY OFFICER]',
       policy: '[CHIEF MEDICAL / POLICY]',
+      legal: '[SECURITY / LEGAL COMPLIANCE]',
+      appstore: '[SECURITY / APP-STORE GUARD]',
       scanner: '[SECURITY OFFICER / SKILL SCANNER]',
       circuit: '[SECURITY OFFICER / CIRCUIT BREAKER]',
+      commit: '[FIRST OFFICER / COMMIT GUARD]',
       cascade: '[SCIENCE OFFICER / CASCADE SCOPE]',
       audit: '[DECK LOG]',
       cve: '[RUNTIME SHIELD]',
+      updater: '[FLEET UPDATER]',
       sim: '[SIM DECK]'
     },
     defaults: {

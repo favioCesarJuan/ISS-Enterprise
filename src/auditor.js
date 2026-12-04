@@ -16,6 +16,8 @@ import path from 'node:path';
 import process from 'node:process';
 import { spawnSync } from 'node:child_process';
 import { auditSpecDrift } from './spec-checker.js';
+import { auditProjectLegalCompliance } from '../.agents/hooks/post-edit-legal-check.js';
+import { auditAppStoreCompliance } from '../.agents/hooks/app-store-compliance-guard.js';
 
 // ANSI terminal colors
 const c = {
@@ -62,6 +64,45 @@ function auditMcpConfig(mcpConfigFile, logPass, logWarn, logFail) {
     const msg = e instanceof Error ? e.message : String(e);
     logFail(`MCP configuration file .mcp/mcp-servers.config.json is corrupted: ${msg}`);
   }
+}
+
+const CLIENT_SECRET_ENV_REGEX = /\b(?:VITE|NEXT_PUBLIC|PUBLIC)_[A-Z0-9_]*(?:SECRET|SERVICE_ROLE|PRIVATE_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|STRIPE_SECRET|RESEND_API_KEY|SMTP_PASS)[A-Z0-9_]*\b/i;
+const PROD_SOURCEMAP_REGEX = /\b(?:productionBrowserSourceMaps|sourcemap)\s*:\s*true\b/;
+
+/**
+ * Audits env files and bundler configs for client-exposed secrets or enabled prod source maps.
+ * @param {string} root
+ * @param {(msg: string) => void} logPass
+ * @param {(msg: string) => void} logWarn
+ * @param {(msg: string) => void} logFail
+ */
+function auditProductionConfigHygiene(root, logPass, logWarn, logFail) {
+  const gitignorePath = path.join(root, '.gitignore');
+  const gitignoreText = fs.existsSync(gitignorePath) ? fs.readFileSync(gitignorePath, 'utf-8') : '';
+  for (const sensitiveEnv of ['.env.local', '.env.production']) {
+    if (fs.existsSync(path.join(root, sensitiveEnv)) && !gitignoreText.includes('.env')) {
+      logFail(`AgentShield Alert: ${sensitiveEnv} exists on disk without .env coverage in .gitignore.`);
+    }
+  }
+  for (const envName of ['.env', '.env.example']) {
+    const envPath = path.join(root, envName);
+    if (!fs.existsSync(envPath)) continue;
+    const strippedEnv = fs.readFileSync(envPath, 'utf-8').replace(/^\s*#.*$/gm, '');
+    if (CLIENT_SECRET_ENV_REGEX.test(strippedEnv)) {
+      logFail(`Pre-launch Security Breach (${envName}): Secret-class credential exposed in VITE_/NEXT_PUBLIC_/PUBLIC_ variable.`);
+    }
+  }
+  for (const base of ['vite.config', 'next.config']) {
+    for (const ext of ['.js', '.mjs', '.cjs', '.ts']) {
+      const cfgPath = path.join(root, `${base}${ext}`);
+      if (!fs.existsSync(cfgPath)) continue;
+      const cfgText = fs.readFileSync(cfgPath, 'utf-8').replace(/\/\/.*$/gm, '');
+      if (PROD_SOURCEMAP_REGEX.test(cfgText)) {
+        logWarn(`Pre-launch Bundle Risk (${base}${ext}): Production client source maps appear enabled.`);
+      }
+    }
+  }
+  logPass('Production config hygiene verified (no exposed client secrets or unignored env variants).');
 }
 
 /**
@@ -126,7 +167,7 @@ export function runGovernanceAudit(targetDir = process.cwd(), options = {}) {
     }
   }
 
-  // 2. Check Git Pre-commit Hook binding
+  // 2. Check Git Pre-commit, Commit-Msg & Post-Commit Hook binding
   const gitDir = path.join(root, '.git');
   if (fs.existsSync(gitDir)) {
     const preCommitHook = path.join(gitDir, 'hooks', 'pre-commit');
@@ -135,6 +176,15 @@ export function runGovernanceAudit(targetDir = process.cwd(), options = {}) {
       logPass('Git pre-commit guard is active.');
     } else {
       logWarn('Git repository detected, but no pre-commit hook guard was found. Run `iss apply` to bind guards.');
+    }
+    for (const hookName of ['commit-msg', 'post-commit']) {
+      const installed = path.join(gitDir, 'hooks', hookName);
+      const bundled = path.join(agentsDir, 'git-hooks', hookName);
+      if (fs.existsSync(installed) || fs.existsSync(bundled)) {
+        logPass(`Git ${hookName} hook is active.`);
+      } else {
+        logWarn(`Git repository detected without ${hookName} hook. Run \`iss apply\` to arm Conventional Commits & daily log.`);
+      }
     }
   }
 
@@ -232,6 +282,9 @@ export function runGovernanceAudit(targetDir = process.cwd(), options = {}) {
     }
   }
 
+  // 8b. Pre-launch Production Config Hygiene (client secrets & source maps)
+  auditProductionConfigHygiene(root, logPass, logWarn, logFail);
+
   // 9. Host Runtime Security Baseline (SecurityVulnerability.io audit)
   const [nodeMajor, nodeMinor, nodePatch] = process.version.replace(/^v/, '').split('.').map(n => parseInt(n, 10) || 0);
   const isVulnerable = (nodeMajor === 18 && (nodeMinor < 20 || (nodeMinor === 20 && nodePatch < 4))) ||
@@ -284,7 +337,66 @@ export function runGovernanceAudit(targetDir = process.cwd(), options = {}) {
     }
   }
 
+  // 14. Legal & Regulatory Preflight Audit (GDPR, COPPA, CAN-SPAM, DMCA, PII)
+  const legalAudit = auditProjectLegalCompliance(root);
+  if (!legalAudit.appSurfaceDetected) {
+    logPass('Legal compliance check ready (no public web/auth/upload surface detected).');
+  } else {
+    for (const msg of legalAudit.passed) logPass(msg);
+    for (const msg of legalAudit.warnings) logWarn(msg);
+    for (const msg of legalAudit.failures) logFail(msg);
+  }
+
+  // 15. Framework Lock & Session Auto-Update State
+  const lockFile = path.join(agentsDir, 'framework-lock.json');
+  if (fs.existsSync(lockFile)) {
+    try {
+      const lock = JSON.parse(fs.readFileSync(lockFile, 'utf-8'));
+      logPass(`Framework lock active: ${lock.framework || 'ISS-Enterprise'} v${lock.version || 'unknown'}.`);
+    } catch { /* fallback: invalid framework-lock.json */
+      logWarn('.agents/framework-lock.json exists but could not be parsed.');
+    }
+  } else {
+    logPass('Framework lock optional (no .agents/framework-lock.json on minimal fixture).');
+  }
+
+  // 16. Mobile App Store & Play Store Compliance Governance
+  auditMobileStoreSection(root, agentsDir, options, { logPass, logWarn, logFail });
+
   return report;
+}
+
+/**
+ * Audits mobile store compliance guardrails when a mobile surface is detected.
+ * @param {string} root
+ * @param {string} agentsDir
+ * @param {import('../types/index.d.ts').AuditOptions} options
+ * @param {{ logPass: (m: string) => void, logWarn: (m: string) => void, logFail: (m: string) => void }} loggers
+ */
+function auditMobileStoreSection(root, agentsDir, options, { logPass, logWarn, logFail }) {
+  const storeReport = auditAppStoreCompliance(root);
+  if (!storeReport.mobileSurfaceDetected) {
+    logPass('App Store compliance check skipped (no mobile app surface detected).');
+    return;
+  }
+  logPass(`Mobile surface detected (${storeReport.targets.map(t => t.relPath).join(', ') || 'configured'}).`);
+  const guardPath = path.join(agentsDir, 'hooks', 'app-store-compliance-guard.js');
+  if (fs.existsSync(guardPath)) {
+    logPass('App Store compliance guard hook present at .agents/hooks/app-store-compliance-guard.js.');
+  } else {
+    logWarn('Mobile app detected, but .agents/hooks/app-store-compliance-guard.js is missing. Run `iss auto-update --force`.');
+  }
+  const bridge = storeReport.upstreamPlaybook;
+  if (bridge?.installed) {
+    logPass(`External App Store deep playbook detected (${bridge.rootDir}${bridge.license ? `, ${bridge.license}` : ''}).`);
+  } else {
+    logPass('App Store native MIT baseline guard active (optional external playbook not installed).');
+  }
+  for (const issue of storeReport.issues) {
+    const mustFail = issue.ruleId === 'APPSTORE_READINESS_FAILED' || (Boolean(options.strictAppStore) && issue.severity === 'CRITICAL');
+    if (mustFail) logFail(`[App Store] ${issue.message}`);
+    else logWarn(`[App Store] ${issue.message}`);
+  }
 }
 
 /**

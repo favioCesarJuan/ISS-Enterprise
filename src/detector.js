@@ -22,6 +22,68 @@ export const ARCHETYPES = {
   SYSTEM_CLI_RUST_GO: 'SYSTEM_CLI_RUST_GO'
 };
 
+/** @param {string} targetDir @returns {{ expo: boolean, flutter: boolean, capacitor: boolean, reactNative: boolean, native: boolean }} */
+function inspectMobileSignals(targetDir) {
+  let pkgDeps = /** @type {Record<string, string>} */ ({});
+  const pkgPath = path.join(targetDir, 'package.json');
+  if (fs.existsSync(pkgPath)) {
+    try {
+      const p = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
+      pkgDeps = { ...(p.dependencies || {}), ...(p.devDependencies || {}) };
+    } catch { /* fallback: invalid package.json */ }
+  }
+  let hasExpoJson = false;
+  const appJsonPath = path.join(targetDir, 'app.json');
+  if (fs.existsSync(appJsonPath)) {
+    try { hasExpoJson = Boolean(JSON.parse(fs.readFileSync(appJsonPath, 'utf-8'))?.expo); }
+    catch { /* fallback: invalid app.json */ }
+  }
+  const hasExpoCfg = hasExpoJson || ['app.config.js', 'app.config.ts', 'app.config.mjs', 'app.config.cjs', 'eas.json'].some(f => fs.existsSync(path.join(targetDir, f)));
+  const pubspec = path.join(targetDir, 'pubspec.yaml');
+  const flutter = fs.existsSync(pubspec) && /\bflutter\s*:/m.test(fs.readFileSync(pubspec, 'utf-8'));
+  const capacitor = ['capacitor.config.ts', 'capacitor.config.js', 'capacitor.config.json'].some(f => fs.existsSync(path.join(targetDir, f)));
+  const native = fs.existsSync(path.join(targetDir, 'ios')) || fs.existsSync(path.join(targetDir, 'android')) || fs.existsSync(path.join(targetDir, 'Info.plist')) || fs.existsSync(path.join(targetDir, 'AndroidManifest.xml'));
+  return { expo: hasExpoCfg || 'expo' in pkgDeps, flutter, capacitor, reactNative: 'react-native' in pkgDeps, native };
+}
+
+/** @param {string} rootDir @param {Record<string, string>} rootDeps */
+function detectWorkspaceMobileAndTauri(rootDir, rootDeps) {
+  /** @type {string[]} */
+  const mobileTargets = [];
+  let hasExpo = 'expo' in rootDeps;
+  let hasFlutter = false;
+  let hasCapacitor = false;
+  let hasTauri = fs.existsSync(path.join(rootDir, 'src-tauri', 'tauri.conf.json'));
+
+  for (const parent of ['apps', 'packages']) {
+    const pDir = path.join(rootDir, parent);
+    if (!fs.existsSync(pDir) || !fs.statSync(pDir).isDirectory()) continue;
+    for (const ent of fs.readdirSync(pDir, { withFileTypes: true })) {
+      if (!ent.isDirectory() || ent.name === 'node_modules') continue;
+      const subDir = path.join(pDir, ent.name);
+      if (fs.existsSync(path.join(subDir, 'src-tauri', 'tauri.conf.json'))) hasTauri = true;
+      const sig = inspectMobileSignals(subDir);
+      if (sig.expo || sig.flutter || sig.capacitor || sig.reactNative || sig.native) {
+        mobileTargets.push(`${parent}/${ent.name}`);
+        if (sig.expo) hasExpo = true;
+        if (sig.flutter) hasFlutter = true;
+        if (sig.capacitor) hasCapacitor = true;
+      }
+    }
+  }
+
+  const rootSig = inspectMobileSignals(rootDir);
+  const isRealRootMobile = 'expo' in rootDeps || 'react-native' in rootDeps || rootSig.flutter || rootSig.capacitor || rootSig.native;
+  if ((rootSig.expo || rootSig.flutter || rootSig.capacitor || rootSig.reactNative || rootSig.native) && (mobileTargets.length === 0 || isRealRootMobile)) {
+    mobileTargets.push('.');
+    if (rootSig.expo) hasExpo = true;
+    if (rootSig.flutter) hasFlutter = true;
+    if (rootSig.capacitor) hasCapacitor = true;
+  }
+
+  return { mobileTargets, hasMobileApp: mobileTargets.length > 0, hasExpo, hasFlutter, hasCapacitor, hasTauri };
+}
+
 /**
  * Scans a target directory and returns an exhaustive archetype profile.
  * @param {string} [targetDir]
@@ -102,7 +164,8 @@ export function detectProject(targetDir = process.cwd()) {
 
   const hasNext = 'next' in allDeps;
   const hasNest = '@nestjs/core' in allDeps;
-  const hasExpo = 'expo' in allDeps;
+  const mobScan = detectWorkspaceMobileAndTauri(dir, allDeps);
+  const hasExpo = mobScan.hasExpo;
   const hasAstro = 'astro' in allDeps || hasAstroConfig;
   const hasVite = 'vite' in allDeps;
   const hasTailwind = 'tailwindcss' in allDeps;
@@ -127,11 +190,13 @@ export function detectProject(targetDir = process.cwd()) {
   if ((hasTurbo || hasPnpmWorkspace) && (hasApps || hasPackages)) {
     archetype = ARCHETYPES.FULLSTACK_MONOREPO;
     summary = 'Complex Monorepo with workspaces and distributed packages.';
-  } else if (hasExpo || hasFlutter || ('react-native' in allDeps && !hasNext)) {
+  } else if (hasExpo || hasFlutter || mobScan.hasFlutter || mobScan.hasCapacitor || ('react-native' in allDeps && !hasNext)) {
     archetype = ARCHETYPES.MOBILE_CROSS_PLATFORM;
-    summary = hasFlutter
+    summary = (hasFlutter || mobScan.hasFlutter)
       ? 'Mobile Cross-Platform Application (Flutter / Dart).'
-      : 'Mobile Cross-Platform Application (Expo / React Native).';
+      : mobScan.hasCapacitor
+        ? 'Mobile Cross-Platform Application (Capacitor).'
+        : 'Mobile Cross-Platform Application (Expo / React Native).';
   } else if (isChromeExtension) {
     archetype = ARCHETYPES.CHROME_EXTENSION;
     summary = 'Browser Web Extension (Manifest V3 / WebExtensions).';
@@ -185,7 +250,10 @@ export function detectProject(targetDir = process.cwd()) {
       hasExpo,
       hasAstro,
       hasVite,
-      hasFlutter,
+      hasFlutter: hasFlutter || mobScan.hasFlutter,
+      hasCapacitor: mobScan.hasCapacitor,
+      hasMobileApp: mobScan.hasMobileApp,
+      hasTauri: mobScan.hasTauri,
       hasPython,
       hasFastApi,
       hasDjango,
@@ -199,6 +267,7 @@ export function detectProject(targetDir = process.cwd()) {
       hasBiome
     },
     stylingStrategy,
-    detectedFrameworks: Object.keys(allDeps).slice(0, 15)
+    detectedFrameworks: Object.keys(allDeps).slice(0, 15),
+    mobileTargets: mobScan.mobileTargets
   };
 }
