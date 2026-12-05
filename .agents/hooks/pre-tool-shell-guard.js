@@ -12,6 +12,7 @@
 import path from 'node:path';
 import process from 'node:process';
 import { getHookLabel } from './theme-loader.js';
+import { isDirectExecution, loadEffectivePolicy } from './policy-loader.js';
 
 const guardLabel = () => getHookLabel('guard');
 const simLabel = () => getHookLabel('sim');
@@ -61,8 +62,11 @@ function normalizeTargetPath(target = '') {
   const raw = String(target).replace(/\\/g, '/');
   if (!raw) return '';
   const lexical = path.posix.normalize(raw);
-  if (path.isAbsolute(raw) || lexical.startsWith('..')) {
-    return path.resolve(raw).replace(/\\/g, '/');
+  if (path.posix.isAbsolute(lexical)) {
+    return lexical;
+  }
+  if (lexical.startsWith('..')) {
+    return path.resolve(raw).replace(/\\/g, '/').replace(/^[A-Za-z]:/, '');
   }
   return lexical;
 }
@@ -87,7 +91,8 @@ function normalizeTargetPath(target = '') {
  */
 export function evaluateSecurity(payload = {}, options = {}) {
   const { tool = '', args = {} } = payload;
-  const rigidity = String(options.rigidity || process.env.SHIELD_RIGIDITY || 'standard').toLowerCase();
+  const policy = loadEffectivePolicy(process.cwd(), { rigidity: options.rigidity });
+  const rigidity = policy.rigidity;
 
   /** @param {string} reason @returns {SecurityVerdict} */
   const blockOrWarn = (reason) => {
@@ -178,7 +183,7 @@ function runSelfTest() {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) {
+if (isDirectExecution(import.meta.url)) {
   if (process.argv.includes('--test')) {
     runSelfTest();
   } else {

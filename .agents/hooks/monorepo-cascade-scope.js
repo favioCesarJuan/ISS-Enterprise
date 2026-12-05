@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { getHookLabel } from './theme-loader.js';
+import { isDirectExecution } from './policy-loader.js';
 
 const scopeLabel = () => getHookLabel('cascade');
 const simLabel = () => getHookLabel('sim');
@@ -190,7 +191,7 @@ export function calculateAffectedNodes(changedFiles = [], rootDir = process.cwd(
   return Array.from(affected);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) {
+if (isDirectExecution(import.meta.url)) {
   if (process.argv.includes('--test')) {
     console.log(`${simLabel()} ${scopeLabel()}: Running monorepo cascade scope self-test...`);
 

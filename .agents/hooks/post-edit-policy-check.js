@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { getHookLabel } from './theme-loader.js';
+import { isDirectExecution, loadEffectivePolicy } from './policy-loader.js';
 
 const policyLabel = () => getHookLabel('policy');
 const simLabel = () => getHookLabel('sim');
@@ -39,6 +40,20 @@ export const POLICY_RULES = [
     name: 'Clean Code Hygiene',
     regex: /console\.log\s*\(/,
     message: 'Raw console.log left in domain code. Use structured logger or remove before completing.',
+    severity: 'WARNING'
+  },
+  {
+    id: 'NO_CLIENT_SECRET_ENV',
+    name: 'Client Bundle Secret Isolation',
+    regex: /\b(?:VITE|NEXT_PUBLIC|PUBLIC)_[A-Z0-9_]*(?:SECRET|SERVICE_ROLE|PRIVATE_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|STRIPE_SECRET|RESEND_API_KEY|SMTP_PASS)[A-Z0-9_]*\b/i,
+    message: 'Secret-class credential exposed in client-prefixed env var (VITE_/NEXT_PUBLIC_/PUBLIC_). Keep payment, AI, SMTP, and service_role keys server-side only.',
+    severity: 'ERROR'
+  },
+  {
+    id: 'NO_PROD_SOURCEMAPS',
+    name: 'Disable Production Client Source Maps',
+    regex: /\b(?:productionBrowserSourceMaps|sourcemap)\s*:\s*true\b/,
+    message: 'Production client source maps appear enabled in bundler config. Set sourcemap/productionBrowserSourceMaps to false before shipping.',
     severity: 'WARNING'
   }
 ];
@@ -89,6 +104,10 @@ const CODE_EXTENSIONS = new Set([
   '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx',
   '.py', '.go', '.rs', '.java', '.cs', '.kt', '.rb', '.php'
 ]);
+
+const CLIENT_CODE_EXTENSIONS = new Set([...CODE_EXTENSIONS, '.astro', '.vue', '.svelte']);
+const BUNDLER_CONFIG_REGEX = /(?:^|\/)(?:vite|next)\.config\.[cm]?[jt]s$/i;
+const ENV_FILE_REGEX = /^\.env(?:\.|$)/i;
 
 const CLI_CONSOLE_EXEMPT_REGEX = /(?:^|\/)(?:bin|examples|scripts|\.agents\/hooks)\/|(?:^|\/)(?:cli|themes|auditor)\.js$/i;
 
@@ -368,6 +387,97 @@ export function evaluateKissHeuristics(filePath, content = '', options = {}) {
 }
 
 /**
+ * Resolves the scannable text for a rule, or null if the rule does not apply to filePath.
+ * @param {string} ruleId
+ * @param {{ normalizedPath: string, content: string, stripped: string, allowTailwind: boolean, isCliEntrypoint: boolean }} ctx
+ * @returns {string | null}
+ */
+function resolvePolicyTarget(ruleId, ctx) {
+  if (ruleId === 'NO_TAILWIND_IMPORT') return ctx.allowTailwind ? null : ctx.content;
+  if (ruleId === 'NO_RAW_CONSOLE_LOG_PRODUCTION') return ctx.isCliEntrypoint ? null : ctx.stripped;
+  if (ruleId === 'NO_CLIENT_SECRET_ENV') {
+    const isEnv = ENV_FILE_REGEX.test(path.basename(ctx.normalizedPath));
+    const ext = path.extname(ctx.normalizedPath).toLowerCase();
+    if (!isEnv && !CLIENT_CODE_EXTENSIONS.has(ext)) return null;
+    return isEnv ? ctx.content.replace(/^\s*#.*$/gm, '') : ctx.stripped;
+  }
+  if (ruleId === 'NO_PROD_SOURCEMAPS') {
+    return BUNDLER_CONFIG_REGEX.test(ctx.normalizedPath) ? ctx.stripped : null;
+  }
+  return ctx.stripped;
+}
+
+/**
+ * Detects Spanish Markdown files whose prose was stripped of orthographic accents (adapted from @keber/qa-framework).
+ * @param {string} filePath
+ * @param {string} content
+ * @returns {PolicyIssue[]}
+ */
+function checkSpanishMarkdownAccents(filePath, content) {
+  if (!filePath.toLowerCase().endsWith('.md')) return [];
+  const prose = content
+    .replace(/^---\n[\s\S]*?\n---/, ' ')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`\n]*`/g, ' ')
+    .replace(/\]\([^)]*\)/g, '] ')
+    .replace(/<[^>\n]*>/g, ' ');
+  const words = prose.toLowerCase().match(/[a-z\u00e0-\u00ff]+/g) || [];
+  if (words.length < 60) return [];
+  const markers = new Set(['que', 'para', 'con', 'por', 'los', 'las', 'del', 'una', 'como', 'pero', 'este', 'esta', 'estos', 'estas', 'sin', 'sobre', 'desde', 'cuando', 'donde', 'cada', 'todo', 'todos', 'toda', 'todas', 'entre', 'hasta', 'porque', 'segun', 'debe', 'deben', 'ser', 'son', 'hay', 'muy', 'ya', 'si', 'lo', 'le', 'se']);
+  const density = words.filter((w) => markers.has(w)).length / words.length;
+  if (density >= 0.07 && !/[\u00e1\u00e9\u00ed\u00f3\u00fa\u00c1\u00c9\u00cd\u00d3\u00da\u00f1\u00d1\u00fc\u00dc]/.test(content)) {
+    return [{
+      ruleId: 'QA_SPANISH_ACCENTS_STRIPPED',
+      ruleName: 'Spanish Orthographic Accent Integrity',
+      message: 'Spanish Markdown prose contains >= 60 words with no accented characters; preserve tildes (a/e/i/o/u/n) to prevent UI/spec selector mismatches.',
+      severity: 'WARNING',
+      file: filePath
+    }];
+  }
+  return [];
+}
+
+/**
+ * Detects terminal/parser-unsafe typographic smart quotes and UTF-8 BOM in code/env files (adapted from @keber/qa-framework).
+ * @param {string} filePath
+ * @param {string} content
+ * @returns {PolicyIssue[]}
+ */
+function checkUnsafeTypographicChars(filePath, content) {
+  if (!/(?:\.(?:[cm]?[jt]s|tsx|jsx|sh|ps1|example)$|^\.env(?:\.|$))/i.test(path.basename(filePath))) return [];
+  if (/[\u201C\u201D\u2018\u2019\uFEFF]/.test(content)) {
+    return [{
+      ruleId: 'QA_UNSAFE_TYPOGRAPHIC_CHARS',
+      ruleName: 'Terminal & Parser Character Safety',
+      message: 'Smart quotes or UTF-8 BOM detected in code/config file; replace with ASCII quotes (" or \') to avoid parser/terminal failures.',
+      severity: 'WARNING',
+      file: filePath
+    }];
+  }
+  return [];
+}
+
+/**
+ * Detects arbitrary waitForTimeout() sleeps in Playwright/E2E test specs (adapted from @keber/qa-framework).
+ * @param {string} filePath
+ * @param {string} content
+ * @returns {PolicyIssue[]}
+ */
+function checkE2eArbitrarySleep(filePath, content) {
+  if (!/(?:\.(?:spec|e2e)\.[cm]?[jt]sx?$|(?:^|\/)(?:e2e|playwright)\/.*\.[cm]?[jt]sx?$)/i.test(filePath)) return [];
+  if (/\bwaitForTimeout\s*\(/.test(stripCommentsAndStrings(content)) || /\.waitForTimeout\s*\(/.test(content)) {
+    return [{
+      ruleId: 'QA_E2E_ARBITRARY_SLEEP',
+      ruleName: 'E2E Deterministic Wait Policy',
+      message: 'Arbitrary waitForTimeout() sleep detected in E2E spec; replace with deterministic locator/network assertions.',
+      severity: 'WARNING',
+      file: filePath
+    }];
+  }
+  return [];
+}
+
+/**
  * Scans a file's content against policy rules and KISS simplicity heuristics.
  * @param {string} filePath
  * @param {string} content
@@ -377,34 +487,38 @@ export function evaluateKissHeuristics(filePath, content = '', options = {}) {
 export function checkFilePolicy(filePath, content, options = {}) {
   /** @type {PolicyIssue[]} */
   const issues = [];
-  const allowTailwind = options.allowTailwind ?? (process.env.ALLOW_TAILWIND === 'true');
-  const rigidity = String(options.rigidity || process.env.SHIELD_RIGIDITY || 'standard').toLowerCase();
+  const policy = loadEffectivePolicy(process.cwd(), {
+    allowTailwind: options.allowTailwind,
+    rigidity: options.rigidity
+  });
+  const allowTailwind = policy.allowTailwind;
+  const rigidity = policy.rigidity;
   const normalizedPath = String(filePath || '').replace(/\\/g, '/');
   const stripped = stripCommentsAndStrings(content);
   const isCliEntrypoint = CLI_CONSOLE_EXEMPT_REGEX.test(normalizedPath) && options.strictConsoleLog !== true;
+  const ctx = { normalizedPath, content, stripped, allowTailwind, isCliEntrypoint };
 
   for (const rule of POLICY_RULES) {
-    if (rule.id === 'NO_TAILWIND_IMPORT' && allowTailwind) {
+    const targetText = resolvePolicyTarget(rule.id, ctx);
+    if (targetText === null || !rule.regex.test(targetText)) {
       continue;
     }
-    if (rule.id === 'NO_RAW_CONSOLE_LOG_PRODUCTION' && isCliEntrypoint) {
-      continue;
-    }
-    const targetText = rule.id === 'NO_TAILWIND_IMPORT' ? content : stripped;
-    if (rule.regex.test(targetText)) {
-      issues.push({
-        ruleId: rule.id,
-        ruleName: rule.name,
-        message: rule.message,
-        severity: rigidity === 'fast-track' && rule.severity === 'ERROR' ? 'WARNING' : rule.severity,
-        file: filePath
-      });
-    }
+    issues.push({
+      ruleId: rule.id,
+      ruleName: rule.name,
+      message: rule.message,
+      severity: rigidity === 'fast-track' && rule.severity === 'ERROR' ? 'WARNING' : rule.severity,
+      file: filePath
+    });
   }
 
   if (options.enableKiss !== false) {
     issues.push(...evaluateKissHeuristics(filePath, content, options));
   }
+
+  issues.push(...checkSpanishMarkdownAccents(normalizedPath, content));
+  issues.push(...checkUnsafeTypographicChars(normalizedPath, content));
+  issues.push(...checkE2eArbitrarySleep(normalizedPath, content));
 
   return issues;
 }
@@ -455,11 +569,32 @@ function runSelfTest() {
     export const doc = \`BAN continuous polling: setInterval(() => fetch('/x'), 1000)\`;
   `;
 
+  const clientSecretCode = `const k = import.meta.env.VITE_OPENAI_API_KEY;`;
+  const envSecretCode = `NEXT_PUBLIC_SUPABASE_SERVICE_ROLE_KEY=abc\n`;
+  const sourceMapCfg = `export default { build: { sourcemap: true } };`;
+  const mdDocCode = `Never expose VITE_OPENAI_API_KEY in browser env.`;
+  const normalTsCode = `const cfg = { sourcemap: true };`;
+
   const pollIssues = checkFilePolicy('poll.ts', dirtyPollingCode);
   const tailwindIssues = checkFilePolicy('tw.tsx', tailwindCode);
   const kissIssues = checkFilePolicy('complex.ts', kissViolationCode);
   const cleanIssues = checkFilePolicy('clean.tsx', cleanCode);
   const docIssues = checkFilePolicy('generator.js', docTemplateCode);
+  const secretCodeIssues = checkFilePolicy('src/client.ts', clientSecretCode);
+  const secretEnvIssues = checkFilePolicy('.env', envSecretCode);
+  const sourceMapIssues = checkFilePolicy('vite.config.ts', sourceMapCfg);
+  const mdDocIssues = checkFilePolicy('README.md', mdDocCode);
+  const normalTsIssues = checkFilePolicy('src/normal.ts', normalTsCode);
+  const strippedSpanishMd =
+    'Este documento describe como los usuarios deben configurar cada modulo del sistema para que todos los procesos funcionen sin errores cuando se ejecuta la validacion automatica sobre los formularios y las tablas del panel principal pero la documentacion debe conservar cada tilde porque de lo contrario los selectores fallan en produccion y generan falsos negativos en todas las pruebas automaticas que corren sobre cada ambiente de integracion continua.';
+  const validSpanishMd =
+    'Este documento describe cómo los usuarios deben configurar cada módulo del sistema para que todos los procesos funcionen sin errores cuando se ejecuta la validación automática sobre los formularios y las tablas del panel principal.';
+  const smartQuoteTs = `const msg = ${String.fromCharCode(0x201c)}hola${String.fromCharCode(0x201d)};`;
+  const e2eSleepSpec = `test('login', async ({ page }) => { await page.waitForTimeout(500); });`;
+  const spanishAccentIssues = checkFilePolicy('docs/spec.md', strippedSpanishMd);
+  const spanishValidIssues = checkFilePolicy('docs/spec.md', validSpanishMd);
+  const smartQuoteIssues = checkFilePolicy('src/config.ts', smartQuoteTs);
+  const e2eSleepIssues = checkFilePolicy('tests/e2e/login.spec.ts', e2eSleepSpec);
 
   let passed = true;
 
@@ -477,6 +612,20 @@ function runSelfTest() {
     console.log('CAUGHT forbidden Tailwind import.');
   }
 
+  const hasClientSecretCode = secretCodeIssues.some(i => i.ruleId === 'NO_CLIENT_SECRET_ENV' && i.severity === 'ERROR');
+  const hasClientSecretEnv = secretEnvIssues.some(i => i.ruleId === 'NO_CLIENT_SECRET_ENV' && i.severity === 'ERROR');
+  const hasSourceMapWarn = sourceMapIssues.some(i => i.ruleId === 'NO_PROD_SOURCEMAPS' && i.severity === 'WARNING');
+  if (!hasClientSecretCode || !hasClientSecretEnv || !hasSourceMapWarn) {
+    console.error('FAILED: Did not catch client secret env or prod sourcemap rule.', {
+      secretCodeIssues,
+      secretEnvIssues,
+      sourceMapIssues
+    });
+    passed = false;
+  } else {
+    console.log('CAUGHT client secret env and production sourcemap exposure.');
+  }
+
   const hasKissNesting = kissIssues.some(i => i.ruleId === 'KISS_DEEP_NESTING');
   const hasKissParams = kissIssues.some(i => i.ruleId === 'KISS_EXCESSIVE_PARAMS');
   const hasKissCatch = kissIssues.some(i => i.ruleId === 'KISS_SWALLOWED_ERROR');
@@ -487,8 +636,30 @@ function runSelfTest() {
     console.log('CAUGHT KISS heuristics (deep nesting, >5 params, swallowed error).');
   }
 
-  if (cleanIssues.length > 0 || docIssues.length > 0) {
-    console.error('FAILED: False positives on clean or template-doc code:', [...cleanIssues, ...docIssues]);
+  if (
+    !spanishAccentIssues.some(i => i.ruleId === 'QA_SPANISH_ACCENTS_STRIPPED') ||
+    spanishValidIssues.some(i => i.ruleId === 'QA_SPANISH_ACCENTS_STRIPPED') ||
+    !smartQuoteIssues.some(i => i.ruleId === 'QA_UNSAFE_TYPOGRAPHIC_CHARS') ||
+    !e2eSleepIssues.some(i => i.ruleId === 'QA_E2E_ARBITRARY_SLEEP')
+  ) {
+    console.error('FAILED: Did not enforce qa-framework accent/char/E2E rules.', {
+      spanishAccentIssues,
+      spanishValidIssues,
+      smartQuoteIssues,
+      e2eSleepIssues
+    });
+    passed = false;
+  } else {
+    console.log('CAUGHT qa-framework accent stripping, smart quotes, and E2E waitForTimeout.');
+  }
+
+  if (cleanIssues.length > 0 || docIssues.length > 0 || mdDocIssues.length > 0 || normalTsIssues.length > 0) {
+    console.error('FAILED: False positives on clean, markdown, or non-config code:', [
+      ...cleanIssues,
+      ...docIssues,
+      ...mdDocIssues,
+      ...normalTsIssues
+    ]);
     passed = false;
   } else {
     console.log('CLEAN code passed with 0 policy issues.');
@@ -503,7 +674,7 @@ function runSelfTest() {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) {
+if (isDirectExecution(import.meta.url)) {
   if (process.argv.includes('--test')) {
     runSelfTest();
   } else {

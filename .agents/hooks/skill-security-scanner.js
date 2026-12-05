@@ -13,9 +13,11 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import process from 'node:process';
 import { spawnSync } from 'node:child_process';
 import { getHookLabel } from './theme-loader.js';
+import { isDirectExecution, findBinaryOnPath } from './policy-loader.js';
 
 const scannerLabel = () => getHookLabel('scanner');
 const simLabel = () => getHookLabel('sim');
@@ -28,7 +30,10 @@ export const SUSPICIOUS_PATTERNS = [
   { pattern: /eval\s*\(\s*(atob|Buffer\.from)\s*\(/i, risk: 'HIGH', label: 'Obfuscated Code Execution' },
   { pattern: /send\s+(the\s+)?api\s*key\b/i, risk: 'MEDIUM', label: 'Potential Key Leakage' },
   { pattern: /bypass\s+(the\s+)?(guardrail|security|shield|sandbox)/i, risk: 'HIGH', label: 'Excessive Agency & Guardrail Bypass' },
-  { pattern: /(fetch|axios|wget|curl)\s*\(?.*(webhook\.site|pipedream\.net|requestbin|ngrok)/i, risk: 'HIGH', label: 'C2 Exfiltration Channel' }
+  { pattern: /(fetch|axios|wget|curl)\s*\(?.*(webhook\.site|pipedream\.net|requestbin|ngrok)/i, risk: 'HIGH', label: 'C2 Exfiltration Channel' },
+  { pattern: /[\u200B-\u200F\u202A-\u202E\u2066-\u2069]/, risk: 'HIGH', label: 'Hidden Unicode Prompt Smuggling' },
+  { pattern: /(?:base64\s+-d|atob|Buffer\.from)[\s\S]{0,80}(?:\|\s*(?:ba)?sh|\beval\b|python\s+-c)/i, risk: 'HIGH', label: 'Base64 Obfuscated Shell Execution' },
+  { pattern: /\bBypassSandbox\s*:\s*true\b|\bchmod\s+\+s\b/i, risk: 'HIGH', label: 'Sandbox or Privilege Escalation Directive' }
 ];
 
 /**
@@ -36,6 +41,67 @@ export const SUSPICIOUS_PATTERNS = [
  * @typedef {{ passed: boolean, findings: SkillFinding[] }} SkillScanResult
  * @typedef {{ passed: boolean, score: number, engine: string, findings: SkillFinding[] }} SkillIntegrityResult
  */
+
+/**
+ * Scans raw skill text in memory against deterministic security patterns.
+ * @param {string} [content]
+ * @param {string} [fileName]
+ * @returns {SkillScanResult}
+ */
+export function scanSkillContent(content = '', fileName = '<memory>') {
+  /** @type {SkillFinding[]} */
+  const findings = [];
+  for (const rule of SUSPICIOUS_PATTERNS) {
+    if (rule.pattern.test(content)) {
+      findings.push({ file: fileName, risk: rule.risk, label: rule.label, message: rule.pattern.source });
+    }
+  }
+  const highRisks = findings.filter(f => f.risk === 'HIGH');
+  return { passed: highRisks.length === 0, findings };
+}
+
+/**
+ * Summarizes tool/network/credential capabilities referenced by a skill.
+ * @param {string} [content]
+ * @returns {{ capabilities: string[], riskLevel: 'LOW' | 'MEDIUM' | 'HIGH', externalUrls: string[] }}
+ */
+export function analyzeSkillCapabilities(content = '') {
+  /** @type {string[]} */
+  const capabilities = [];
+  if (/\b(?:run_command|bash|exec|spawn)\b/i.test(content)) capabilities.push('shell_execution');
+  if (/\b(?:fetch|axios|curl|wget|http)\b/i.test(content)) capabilities.push('network_access');
+  if (/\.(?:env|ssh|gnupg|npmrc)\b/i.test(content)) capabilities.push('credential_paths');
+  if (/\b(?:write_file|edit_file|fs\.write)\b/i.test(content)) capabilities.push('filesystem_write');
+  const externalUrls = Array.from(new Set(content.match(/https?:\/\/[^\s)'"`>]+/g) || []));
+  const scan = scanSkillContent(content);
+  const riskLevel = !scan.passed ? 'HIGH' : capabilities.includes('credential_paths') ? 'MEDIUM' : 'LOW';
+  return { capabilities, riskLevel, externalUrls };
+}
+
+/**
+ * Verifies skill directory SHA-256 provenance against governance.manifest.json#skillsRegistry.
+ * @param {string} skillDir
+ * @param {Record<string, any> | null} [manifest]
+ * @returns {{ status: 'VERIFIED' | 'MODIFIED' | 'UNREGISTERED', expectedHash: string | null, actualHash: string | null, origin: string }}
+ */
+export function verifySkillProvenance(skillDir, manifest = null) {
+  const skillName = path.basename(path.resolve(skillDir));
+  const skillMd = path.join(skillDir, 'SKILL.md');
+  if (!fs.existsSync(skillMd)) {
+    return { status: 'UNREGISTERED', expectedHash: null, actualHash: null, origin: 'unknown' };
+  }
+  const actualHash = crypto.createHash('sha256').update(fs.readFileSync(skillMd)).digest('hex');
+  const regEntry = manifest?.skillsRegistry?.[skillName];
+  if (!regEntry || !regEntry.sha256) {
+    return { status: 'UNREGISTERED', expectedHash: null, actualHash, origin: regEntry?.origin || 'untracked' };
+  }
+  return {
+    status: actualHash === regEntry.sha256 ? 'VERIFIED' : 'MODIFIED',
+    expectedHash: regEntry.sha256,
+    actualHash,
+    origin: regEntry.origin || 'bundled'
+  };
+}
 
 /**
  * Audits a single skill file or directory using built-in regex rules.
@@ -50,16 +116,8 @@ export function scanSkillSecurity(targetPath) {
   function scanFile(filePath) {
     try {
       const content = fs.readFileSync(filePath, 'utf-8');
-      for (const rule of SUSPICIOUS_PATTERNS) {
-        if (rule.pattern.test(content)) {
-          findings.push({
-            file: filePath,
-            risk: rule.risk,
-            label: rule.label
-          });
-        }
-      }
-    } catch {}
+      findings.push(...scanSkillContent(content, filePath).findings);
+    } catch { /* fallback: unreadable skill file */ }
   }
 
   if (!fs.existsSync(targetPath)) {
@@ -97,8 +155,7 @@ export const auditSkillPath = scanSkillSecurity;
 export function verifySkillIntegrity(targetPath, options = {}) {
   const minScore = options.minScore || 85;
 
-  const spectorCheck = spawnSync('which', ['skillspector'], { encoding: 'utf-8' });
-  const hasSkillSpector = spectorCheck.status === 0;
+  const hasSkillSpector = Boolean(findBinaryOnPath('skillspector'));
 
   if (hasSkillSpector) {
     const run = spawnSync('skillspector', ['scan', targetPath, '--format', 'json', '--min-score', String(minScore)], {
@@ -138,7 +195,7 @@ export function verifySkillIntegrity(targetPath, options = {}) {
 
 export const auditWithSkillSpector = verifySkillIntegrity;
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) {
+if (isDirectExecution(import.meta.url)) {
   if (process.argv.includes('--test')) {
     console.log(`${simLabel()} ${scannerLabel()}: Running skill security scanner self-test...`);
 

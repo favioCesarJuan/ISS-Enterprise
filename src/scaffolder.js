@@ -9,6 +9,16 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { findBinaryOnPath } from '../.agents/hooks/policy-loader.js';
+
+export const OFFICIAL_CLI_ADAPTERS = {
+  rust: { bin: 'cargo', args: (/** @type {string} */ dir) => ['init', dir] },
+  go: { bin: 'go', args: (/** @type {string} */ _dir, /** @type {string} */ slug) => ['mod', 'init', slug] },
+  astro: { bin: 'npm', args: (/** @type {string} */ dir) => ['create', 'astro@latest', dir, '--', '--yes'] },
+  nestjs: { bin: 'npx', args: (/** @type {string} */ dir) => ['-y', '@nestjs/cli', 'new', path.basename(dir), '--skip-install'] },
+  expo: { bin: 'npx', args: (/** @type {string} */ dir) => ['-y', 'create-expo-app@latest', dir, '--yes'] }
+};
 
 /**
  * Scaffolds project directories and starter files based on chosen architecture.
@@ -51,6 +61,27 @@ export function scaffoldGreenfieldProject(targetDir, choices = {}) {
   while (end > start && rawSlug[end - 1] === '-') end--;
   const safeSlug = rawSlug.slice(start, end) || 'app';
 
+  if (choices.useOfficialCli) {
+    const adapterKey = /\brust\b|cargo/i.test(purpose) ? 'rust'
+      : /\bgo\b|golang/i.test(purpose) ? 'go'
+        : /astro/i.test(purpose) ? 'astro'
+          : /nest/i.test(purpose) ? 'nestjs'
+            : /expo|react-native/i.test(purpose) ? 'expo' : null;
+    const adapter = adapterKey ? OFFICIAL_CLI_ADAPTERS[adapterKey] : null;
+    if (adapter && findBinaryOnPath(adapter.bin)) {
+      try {
+        fs.mkdirSync(root, { recursive: true });
+        execFileSync(adapter.bin, adapter.args(root, safeSlug), {
+          cwd: adapterKey === 'go' ? root : path.dirname(root),
+          stdio: 'inherit',
+          timeout: 60000
+        });
+        created.push(`${adapterKey}-official-cli-scaffold/`);
+        return created;
+      } catch { /* fallback: official CLI failed or offline; proceed with deterministic offline template */ }
+    }
+  }
+
   // 1. Standard Gitignore
   writeFile('.gitignore', `# Node, Python, Go & Rust
 node_modules/
@@ -72,6 +103,7 @@ build/
 .agents/audit_log.json
 .agents/audit_log.md
 .agents/.circuit_state.json
+.agents/.update_check_state.json
 `);
 
   // 2. Topology Scaffolding

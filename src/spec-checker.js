@@ -12,6 +12,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
+import { execFileSync } from 'node:child_process';
 
 export const VALID_SPEC_STATUSES = ['DRAFT', 'IN_REVIEW', 'APPROVED', 'SUPERSEDED'];
 
@@ -48,7 +49,9 @@ export function parseSpecDocument(filePath, rootDir = process.cwd()) {
     author: null,
     reviewer: null,
     updated: null,
-    target_files: []
+    target_files: [],
+    test_files: [],
+    verification_commands: []
   };
 
   let hasFrontmatter = false;
@@ -59,28 +62,33 @@ export function parseSpecDocument(filePath, rootDir = process.cwd()) {
     hasFrontmatter = true;
     body = content.slice(fmMatch[0].length);
     const lines = fmMatch[1].split(/\r?\n/);
-    let inTargetFiles = false;
+    /** @type {'target_files' | 'test_files' | 'verification_commands' | null} */
+    let activeArrayKey = null;
 
     for (const rawLine of lines) {
       const line = rawLine.trimEnd();
       if (!line.trim() || line.trim().startsWith('#')) continue;
 
-      if (/^target_files\s*:\s*(\[\s*\])?$/.test(line.trim())) {
-        inTargetFiles = !line.trim().endsWith('[]');
+      const arrHeader = line.trim().match(/^(target_files|test_files|verification_commands)\s*:\s*(\[\s*\])?$/);
+      if (arrHeader) {
+        activeArrayKey = arrHeader[2] ? null : /** @type {'target_files' | 'test_files' | 'verification_commands'} */ (arrHeader[1]);
         continue;
       }
 
-      if (inTargetFiles && /^\s+-\s+/.test(rawLine)) {
+      if (activeArrayKey && /^\s+-\s+/.test(rawLine)) {
         const item = rawLine
           .replace(/^\s+-\s+/, '')
           .replace(/\s+#.*$/, '')
           .trim()
           .replace(/^['"]|['"]$/g, '');
-        if (item) meta.target_files.push(item);
+        if (item) {
+          const targetArr = meta[activeArrayKey];
+          if (Array.isArray(targetArr)) targetArr.push(item);
+        }
         continue;
       }
 
-      inTargetFiles = false;
+      activeArrayKey = null;
       const kv = line.match(/^([A-Za-z0-9_]+)\s*:\s*(.*)$/);
       if (kv) {
         const key = kv[1];
@@ -92,16 +100,26 @@ export function parseSpecDocument(filePath, rootDir = process.cwd()) {
     }
   }
 
-  // Extract headings and repo-relative paths from the document body
+  // Extract headings, requirement items, and repo-relative paths from the document body
   /** @type {string[]} */
   const headings = [];
   /** @type {Set<string>} */
   const bodyPaths = new Set();
+  /** @type {import('../types/index.d.ts').SpecRequirementItem[]} */
+  const requirements = [];
 
   for (const line of body.split(/\r?\n/)) {
     const headingMatch = line.match(/^#{1,4}\s+(.+)$/);
     if (headingMatch) {
       headings.push(headingMatch[1].trim());
+    }
+    const reqMatch = line.match(/^\s*-\s*\[([ xX])\]\s*(REQ-[A-Za-z0-9_-]+)\s*:\s*(.+)$/);
+    if (reqMatch) {
+      requirements.push({
+        checked: reqMatch[1].toLowerCase() === 'x',
+        id: reqMatch[2],
+        text: reqMatch[3].trim()
+      });
     }
     if (/\bNEW\b/.test(line)) {
       continue;
@@ -125,7 +143,8 @@ export function parseSpecDocument(filePath, rootDir = process.cwd()) {
     meta,
     referencedFiles,
     missingSections,
-    mtimeMs: stat.mtimeMs
+    mtimeMs: stat.mtimeMs,
+    requirements
   };
 }
 
@@ -169,8 +188,69 @@ function discoverSpecFiles(root) {
   return files;
 }
 
+const ALLOWED_TEST_BINARIES = new Set(['node', 'npm', 'pnpm', 'pytest', 'go', 'cargo', 'flutter', 'bun', 'vitest']);
+
 /**
- * Runs deterministic structural and path-drift checks on SDD specification files.
+ * @param {string} root
+ * @param {import('../types/index.d.ts').SpecFileReport} parsed
+ * @param {{ warnings: string[], failures: string[], notVerified: string[], passed: string[], testExecutions: Array<{ spec: string, command: string, passed: boolean, exitCode: number }> }} buckets
+ * @param {boolean} runTests
+ */
+function verifySpecTestTraceability(root, parsed, buckets, runTests) {
+  const testFiles = parsed.meta.test_files || [];
+  if (testFiles.length === 0) {
+    buckets.warnings.push(`Approved spec '${parsed.relPath}' declares no test_files for behavioral traceability.`);
+    return;
+  }
+
+  /** @type {string[]} */
+  const existingTestContents = [];
+  for (const tf of testFiles) {
+    const resolvedTf = path.resolve(root, tf);
+    const insideRoot = resolvedTf === root || resolvedTf.startsWith(root + path.sep);
+    if (!insideRoot || !fs.existsSync(resolvedTf)) {
+      buckets.failures.push(`Spec test drift in '${parsed.relPath}': declared test_file '${tf}' does not exist.`);
+      continue;
+    }
+    existingTestContents.push(fs.readFileSync(resolvedTf, 'utf-8'));
+  }
+
+  if (existingTestContents.length > 0) {
+    const combined = existingTestContents.join('\n');
+    const targetBasenames = parsed.meta.target_files.map(f => path.basename(f, path.extname(f))).filter(Boolean);
+    const reqIds = (parsed.requirements || []).map(r => r.id);
+    const hasLink = targetBasenames.some(b => combined.includes(b)) || reqIds.some(id => combined.includes(id));
+    if (!hasLink && (targetBasenames.length > 0 || reqIds.length > 0)) {
+      buckets.warnings.push(`Spec '${parsed.relPath}' test_files do not reference declared target_files or REQ-IDs.`);
+    }
+  }
+
+  const verCmds = parsed.meta.verification_commands || [];
+  if (!runTests || verCmds.length === 0) {
+    buckets.notVerified.push(`Spec '${parsed.relPath}' behavioral tests not executed (pass --run-tests with verification_commands).`);
+    return;
+  }
+
+  for (const cmdLine of verCmds) {
+    const parts = cmdLine.trim().split(/\s+/).filter(Boolean);
+    const bin = parts[0];
+    if (!bin || !ALLOWED_TEST_BINARIES.has(bin)) {
+      buckets.warnings.push(`Spec '${parsed.relPath}' skipped non-allowlisted verification command '${cmdLine}'.`);
+      continue;
+    }
+    try {
+      execFileSync(bin, parts.slice(1), { cwd: root, stdio: 'ignore', timeout: 20000 });
+      buckets.testExecutions.push({ spec: parsed.relPath, command: cmdLine, passed: true, exitCode: 0 });
+      buckets.passed.push(`Spec '${parsed.relPath}' verification command passed: ${cmdLine}`);
+    } catch {
+      buckets.testExecutions.push({ spec: parsed.relPath, command: cmdLine, passed: false, exitCode: 1 });
+      buckets.failures.push(`Spec '${parsed.relPath}' verification command failed: ${cmdLine}`);
+    }
+  }
+}
+
+/**
+ * Runs deterministic structural, path-drift, and behavioral test-traceability checks on SDD specs.
  * @param {string} [rootDir]
  * @param {import('../types/index.d.ts').SpecAuditOptions} [options]
  * @returns {import('../types/index.d.ts').SpecDriftReport}
@@ -187,11 +267,15 @@ export function auditSpecDrift(rootDir = process.cwd(), options = {}) {
   const warnings = [];
   /** @type {string[]} */
   const failures = [];
+  /** @type {string[]} */
+  const notVerified = [];
+  /** @type {Array<{ spec: string, command: string, passed: boolean, exitCode: number }>} */
+  const testExecutions = [];
   /** @type {import('../types/index.d.ts').SpecFileReport[]} */
   const specs = [];
 
   if (specFiles.length === 0) {
-    return { ok: true, specsFound: 0, specs, passed, warnings, failures };
+    return { ok: true, specsFound: 0, specs, passed, warnings, failures, notVerified, testExecutions };
   }
 
   for (const filePath of specFiles) {
@@ -238,6 +322,7 @@ export function auditSpecDrift(rootDir = process.cwd(), options = {}) {
       if (missingCount === 0) {
         passed.push(`Spec '${parsed.relPath}' (APPROVED): ${parsed.referencedFiles.length} referenced path(s) verified on disk.`);
       }
+      verifySpecTestTraceability(root, parsed, { warnings, failures, notVerified, passed, testExecutions }, Boolean(options.runTests));
       continue;
     }
 
@@ -259,7 +344,9 @@ export function auditSpecDrift(rootDir = process.cwd(), options = {}) {
     specs,
     passed,
     warnings,
-    failures
+    failures,
+    notVerified,
+    testExecutions
   };
 }
 
@@ -315,6 +402,8 @@ reviewer: Meta-Critic Evaluator (Zero-Context)
 updated: ${today}
 target_files:
 ${targetFiles.map(f => `  - ${f}`).join('\n')}
+test_files: []
+verification_commands: []
 ---
 
 # ${title}
@@ -342,6 +431,7 @@ ${targetFiles.map(f => `| \`${f}\` | \`MODIFY\` | Describe exported functions / 
 - **Malformed Inputs / Boundary Conditions**: Validation rules and error paths.
 
 ## 5. Verification & Acceptance Criteria
+- [ ] REQ-001: Core behavior and edge cases verified by automated tests.
 - Exact runnable test/audit commands (e.g., \`node --test\`, \`node ./bin/iss.js doctor\`).
 
 ## 6. Cold Review Log (Zero-Context Gates)
@@ -362,5 +452,59 @@ ${targetFiles.map(f => `| \`${f}\` | \`MODIFY\` | Describe exported functions / 
     fullPath,
     dryRun: isDryRun,
     content
+  };
+}
+
+/**
+ * Builds an isolated ZERO_CONTEXT_READ_ONLY Cold Review packet for an SDD spec.
+ * Contains only the spec, git diffs of target_files, declared test_files, and drift report.
+ * @param {string} [rootDir]
+ * @param {string} [slug]
+ * @returns {import('../types/index.d.ts').ColdReviewPacket}
+ */
+export function buildColdReviewPacket(rootDir = process.cwd(), slug = '') {
+  const root = path.resolve(rootDir);
+  const cleanSlug = String(slug || '').replace(/\.md$/i, '');
+  const specPath = cleanSlug === 'spec'
+    ? path.join(root, 'spec.md')
+    : path.join(root, 'docs', 'designs', `${cleanSlug}.md`);
+
+  if (!fs.existsSync(specPath)) {
+    throw new Error(`Spec not found at '${path.relative(root, specPath)}'.`);
+  }
+
+  const parsed = parseSpecDocument(specPath, root);
+  const specContent = fs.readFileSync(specPath, 'utf-8');
+  /** @type {Record<string, string>} */
+  const targetDiffs = {};
+  for (const tf of parsed.meta.target_files) {
+    try {
+      const diff = execFileSync('git', ['diff', 'HEAD', '--', tf], { cwd: root, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] });
+      targetDiffs[tf] = diff || '(no uncommitted diff)';
+    } catch {
+      targetDiffs[tf] = '(git diff unavailable)';
+    }
+  }
+
+  /** @type {Record<string, string>} */
+  const testFiles = {};
+  for (const tf of parsed.meta.test_files || []) {
+    const abs = path.resolve(root, tf);
+    if (fs.existsSync(abs)) testFiles[tf] = fs.readFileSync(abs, 'utf-8');
+  }
+
+  return {
+    isolationMode: 'ZERO_CONTEXT_READ_ONLY',
+    specPath: parsed.relPath,
+    specContent,
+    meta: parsed.meta,
+    targetDiffs,
+    testFiles,
+    driftReport: auditSpecDrift(root),
+    promptContract: {
+      readOnly: true,
+      zeroContext: true,
+      requiredVerdictFormat: 'JSON { gate1_paraphrase: "PASS|ABORT", gate2_adversarial: "PASS|ABORT", gate3_readiness: "PASS|ABORT", findings: string[] }'
+    }
   };
 }

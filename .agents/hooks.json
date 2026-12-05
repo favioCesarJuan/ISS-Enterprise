@@ -1,9 +1,17 @@
 {
   "version": "2.0.0",
+  "contractVersion": "1.0.0",
   "engine": "stng-governance-core",
   "theme": "standard",
   "description": "Deterministic Model Hooks Configuration",
   "hooks": [
+    {
+      "event": "sessionStart",
+      "name": "session-auto-update",
+      "path": "./.agents/hooks/session-auto-update.js",
+      "timeout": 15000,
+      "description": "Checks for pending framework governance updates on session start and applies verified updates automatically through the Quadruple Security Gate."
+    },
     {
       "event": "preToolUse",
       "name": "pre-tool-shell-guard",
@@ -19,11 +27,41 @@
       "description": "Halts execution when a single file is modified more than 5 times within 10 minutes."
     },
     {
+      "event": "preToolUse",
+      "name": "git-commit-guard",
+      "path": "./.agents/hooks/git-commit-guard.js",
+      "timeout": 2000,
+      "description": "Validates Conventional Commits (11 Angular types, breaking changes, anti-vague/mixed commit rules) on git commit commands and Git hooks."
+    },
+    {
+      "event": "preToolUse",
+      "name": "app-store-compliance-guard",
+      "path": "./.agents/hooks/app-store-compliance-guard.js",
+      "timeout": 15000,
+      "when": "mobile",
+      "description": "Guards mobile App Store & Google Play submit/release commands and audits privacy manifests, account deletion, permissions, and readiness attestations (mobile targets only)."
+    },
+    {
+      "event": "preToolUse",
+      "name": "pre-commit-style-guard",
+      "path": "./.agents/hooks/pre-commit-style-guard.js",
+      "timeout": 8000,
+      "when": "ui",
+      "description": "Verifies every staged style/UI change before committing against Strict Styling Governance and the 20 Anti-AI-Slop signals (UI/UX projects only, zero exceptions)."
+    },
+    {
       "event": "postInvocation",
       "name": "post-edit-policy-check",
       "path": "./.agents/hooks/post-edit-policy-check.js",
       "timeout": 8000,
       "description": "Scans modified files for prohibited continuous polling, styling policy drift, debug logs, and KISS complexity/error-handling heuristics."
+    },
+    {
+      "event": "postInvocation",
+      "name": "post-edit-legal-check",
+      "path": "./.agents/hooks/post-edit-legal-check.js",
+      "timeout": 8000,
+      "description": "Scans modified files for legal/regulatory traps: external Google Fonts (GDPR), missing COPPA age gates, missing email unsubscribe headers (CAN-SPAM), user upload DMCA notices, and unmasked PII/health data."
     },
     {
       "event": "postInvocation",
