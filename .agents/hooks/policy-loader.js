@@ -24,8 +24,11 @@ import { fileURLToPath } from 'node:url';
 export function isDirectExecution(importMetaUrl) {
   if (!process.argv[1] || !importMetaUrl) return false;
   try {
-    return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(importMetaUrl));
-  } catch { /* fallback: invalid file URL */
+    const argvPath = path.resolve(process.argv[1]);
+    const metaPath = path.resolve(fileURLToPath(importMetaUrl));
+    if (argvPath === metaPath) return true;
+    return fs.realpathSync(argvPath) === fs.realpathSync(metaPath);
+  } catch { /* fallback: invalid file URL or inaccessible path */
     return false;
   }
 }

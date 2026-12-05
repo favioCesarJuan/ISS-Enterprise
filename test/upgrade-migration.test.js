@@ -36,6 +36,7 @@ export function registerUpgradeMigrationTests(runTest) {
       fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
       fs.mkdirSync(path.join(tmpDir, 'test'), { recursive: true });
       fs.mkdirSync(path.join(tmpDir, 'docs/designs'), { recursive: true });
+      fs.writeFileSync(path.join(tmpDir, 'package.json'), JSON.stringify({ name: 'mig-test', type: 'module' }));
       fs.writeFileSync(path.join(tmpDir, 'src/auth.js'), 'export const ok = true;\n');
       fs.writeFileSync(path.join(tmpDir, 'test/auth.test.js'), '// REQ-001 auth\nimport assert from "node:assert/strict";\nassert.ok(true);\n');
       fs.writeFileSync(path.join(tmpDir, 'docs/designs/auth-flow.md'), `---
