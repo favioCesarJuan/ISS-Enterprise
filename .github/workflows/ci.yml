@@ -32,7 +32,8 @@ jobs:
         run: node ./bin/iss.js doctor
 
       - name: Validate Doctor JSON Output
-        run: node -e "const { execFileSync } = require('node:child_process'); const out = JSON.parse(execFileSync('node', ['./bin/iss.js', 'doctor', '--fast', '--json'], { encoding: 'utf8' })); if (typeof out.score !== 'number' || !Array.isArray(out.areas) || out.areas.length !== 8) process.exit(1);"
+        run: |
+          node -e "const { execFileSync } = require('node:child_process'); const out = JSON.parse(execFileSync('node', ['./bin/iss.js', 'doctor', '--fast', '--json'], { encoding: 'utf8' })); if (typeof out.score !== 'number' || !Array.isArray(out.areas) || out.areas.length !== 8) process.exit(1);"
 
       - name: Run Quickstart Demo (Standard & Naval)
         run: |
