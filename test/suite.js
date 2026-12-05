@@ -35,6 +35,12 @@ import { checkFileLegalCompliance, auditProjectLegalCompliance } from '../.agent
 import { checkAndAutoUpdate, compareSemver, mergeHooksJson, hasMobileAppSurface } from '../.agents/hooks/session-auto-update.js';
 import { CONVENTIONAL_TYPES, validateCommitMessage, evaluateCommitShellCommand, recordDailyCommitLog } from '../.agents/hooks/git-commit-guard.js';
 import { detectMobileAppTargets, auditAppStoreCompliance, evaluateAppStoreSubmitCommand } from '../.agents/hooks/app-store-compliance-guard.js';
+import { registerE2eClosedLoopTests } from './e2e-closed-loop.test.js';
+import { registerTransactionRollbackTests } from './transaction-rollback.test.js';
+import { registerSecurityAdversarialTests } from './security-adversarial.test.js';
+import { registerDoctorMaturityTests } from './doctor-maturity.test.js';
+import { registerDetectorMonorepoTests } from './detector-monorepo-confidence.test.js';
+import { registerUpgradeMigrationTests } from './upgrade-migration.test.js';
 
 const PASS = '  \x1b[32m✔\x1b[0m';
 const FAIL = '  \x1b[31m✖\x1b[0m';
@@ -1389,6 +1395,13 @@ await runTest('Pre-Commit UI/UX Style Guard: Conditional UI detection and Anti-A
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+registerE2eClosedLoopTests(runTest);
+registerTransactionRollbackTests(runTest);
+registerSecurityAdversarialTests(runTest);
+registerDoctorMaturityTests(runTest);
+registerDetectorMonorepoTests(runTest);
+registerUpgradeMigrationTests(runTest);
 
 console.log('----------------------------------------------------');
 console.log(`\x1b[1mRESULTS: ${passedTests}/${totalTests} Tests Passed.\x1b[0m\n`);

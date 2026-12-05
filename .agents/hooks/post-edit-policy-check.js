@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { getHookLabel } from './theme-loader.js';
+import { isDirectExecution, loadEffectivePolicy } from './policy-loader.js';
 
 const policyLabel = () => getHookLabel('policy');
 const simLabel = () => getHookLabel('sim');
@@ -486,8 +487,12 @@ function checkE2eArbitrarySleep(filePath, content) {
 export function checkFilePolicy(filePath, content, options = {}) {
   /** @type {PolicyIssue[]} */
   const issues = [];
-  const allowTailwind = options.allowTailwind ?? (process.env.ALLOW_TAILWIND === 'true');
-  const rigidity = String(options.rigidity || process.env.SHIELD_RIGIDITY || 'standard').toLowerCase();
+  const policy = loadEffectivePolicy(process.cwd(), {
+    allowTailwind: options.allowTailwind,
+    rigidity: options.rigidity
+  });
+  const allowTailwind = policy.allowTailwind;
+  const rigidity = policy.rigidity;
   const normalizedPath = String(filePath || '').replace(/\\/g, '/');
   const stripped = stripCommentsAndStrings(content);
   const isCliEntrypoint = CLI_CONSOLE_EXEMPT_REGEX.test(normalizedPath) && options.strictConsoleLog !== true;
@@ -669,7 +674,7 @@ function runSelfTest() {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) {
+if (isDirectExecution(import.meta.url)) {
   if (process.argv.includes('--test')) {
     runSelfTest();
   } else {

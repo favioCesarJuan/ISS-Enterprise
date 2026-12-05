@@ -14,11 +14,14 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { recommendSkillsForArchetype } from './skill-engine.js';
 import { generateFleetEnvConfig, generateOllamaPullScript } from './fleet-manager.js';
 import { resolveRigidityLevel, inferVerificationCommands } from './advisor.js';
 import { createSpecTemplate } from './spec-checker.js';
 import { hasMobileAppSurface } from '../.agents/hooks/session-auto-update.js';
+import { buildGovernanceManifest, computeSha256, readGovernanceManifest, STNG_CONTRACT_VERSION, STNG_PROTOCOL_VERSION } from './manifest.js';
+import { executeTransaction, mergeManagedGitHook } from './transaction.js';
 
 /**
  * @param {string} root
@@ -225,11 +228,14 @@ function buildPreCommitHookContent() {
 node .agents/hooks/pre-tool-shell-guard.js --test || exit 1
 STAGED_FILES=$(git diff --cached --name-only --diff-filter=ACMR 2>/dev/null)
 if [ -n "$STAGED_FILES" ]; then
-  node .agents/hooks/post-edit-policy-check.js $STAGED_FILES || exit 1
-  node .agents/hooks/post-edit-legal-check.js $STAGED_FILES || exit 1
-  if [ -f .agents/hooks/pre-commit-style-guard.js ]; then
-    node .agents/hooks/pre-commit-style-guard.js $STAGED_FILES || exit 1
-  fi
+  echo "$STAGED_FILES" | while IFS= read -r file; do
+    [ -z "$file" ] && continue
+    node .agents/hooks/post-edit-policy-check.js "$file" || exit 1
+    node .agents/hooks/post-edit-legal-check.js "$file" || exit 1
+    if [ -f .agents/hooks/pre-commit-style-guard.js ]; then
+      node .agents/hooks/pre-commit-style-guard.js "$file" || exit 1
+    fi
+  done || exit 1
 else
   node .agents/hooks/post-edit-policy-check.js --test || exit 1
   node .agents/hooks/post-edit-legal-check.js --test || exit 1
@@ -395,9 +401,9 @@ ${discoveryGate}
 
 /** @typedef {(relPath: string, content: string, mode?: number) => void} WriteFileFn */
 
-/** @param {WriteFileFn} writeFile @param {string} cliRoot */
+/** @param {WriteFileFn} writeFile @param {string} cliRoot @returns {string} */
 function emitFrameworkLock(writeFile, cliRoot) {
-  let version = '2.3.0';
+  let version = '2.4.0';
   try {
     version = JSON.parse(fs.readFileSync(path.join(cliRoot, 'package.json'), 'utf-8')).version || version;
   } catch { /* fallback: default version */ }
@@ -405,11 +411,14 @@ function emitFrameworkLock(writeFile, cliRoot) {
   writeFile('.agents/framework-lock.json', JSON.stringify({
     framework: 'ISS-Enterprise',
     version,
+    contractVersion: STNG_CONTRACT_VERSION,
+    stngProtocolVersion: STNG_PROTOCOL_VERSION,
     source: cliRoot,
     installedAt: nowIso,
     updatedAt: nowIso,
     securityAudit: 'PASSED_QUADRUPLE_GATE'
   }, null, 2));
+  return version;
 }
 
 /** @param {WriteFileFn} writeFile @param {string} cliRoot @param {import('../types/index.d.ts').ProjectContext} ctx */
@@ -422,6 +431,7 @@ function emitHooksAndRules(writeFile, cliRoot, ctx) {
   if (fs.existsSync(srcHooksJson)) {
     const parsedHooks = JSON.parse(fs.readFileSync(srcHooksJson, 'utf-8'));
     parsedHooks.theme = ctx.theme;
+    parsedHooks.contractVersion = parsedHooks.contractVersion || STNG_CONTRACT_VERSION;
     if (Array.isArray(parsedHooks.hooks)) {
       parsedHooks.hooks = parsedHooks.hooks.filter((/** @type {{ when?: string }} */ h) => (h.when !== 'mobile' || ctx.hasMobileApp) && (h.when !== 'ui' || hasUi));
     }
@@ -441,6 +451,7 @@ function emitHooksAndRules(writeFile, cliRoot, ctx) {
     ];
     writeFile('.agents/hooks.json', JSON.stringify({
       version: '2.0.0',
+      contractVersion: STNG_CONTRACT_VERSION,
       engine: 'stng-governance-core',
       theme: ctx.theme,
       description: `Deterministic Model Hooks Configuration for ${ctx.projectName}`,
@@ -452,16 +463,22 @@ function emitHooksAndRules(writeFile, cliRoot, ctx) {
   writeFile('.agents/.env', `ALLOW_TAILWIND=${ctx.allowTailwind}\nAGENT_THEME=${ctx.theme}\nSHIELD_RIGIDITY=${ctx.rigidity}\nAUTO_UPDATE=true\n`);
 
   const canonicalHooks = [
-    'theme-loader.js', 'pre-tool-shell-guard.js', 'edit-circuit-breaker.js', 'git-commit-guard.js',
+    'policy-loader.js', 'theme-loader.js', 'pre-tool-shell-guard.js', 'edit-circuit-breaker.js', 'git-commit-guard.js',
     'post-edit-policy-check.js', 'post-edit-legal-check.js', 'session-auto-update.js',
     'audit-log-writer.js', 'skill-security-scanner.js'
   ];
   if (ctx.isMonorepo) canonicalHooks.push('monorepo-cascade-scope.js');
   if (ctx.hasMobileApp) canonicalHooks.push('app-store-compliance-guard.js');
   if (hasUi) canonicalHooks.push('pre-commit-style-guard.js');
+  /** @type {Record<string, string>} */
+  const hookChecksums = {};
   for (const hookFile of canonicalHooks) {
     const srcHook = path.join(cliRoot, '.agents', 'hooks', hookFile);
-    if (fs.existsSync(srcHook)) writeFile(`.agents/hooks/${hookFile}`, fs.readFileSync(srcHook, 'utf-8'), 0o755);
+    if (fs.existsSync(srcHook)) {
+      const rawHook = fs.readFileSync(srcHook, 'utf-8');
+      hookChecksums[hookFile] = computeSha256(rawHook.trim() + '\n');
+      writeFile(`.agents/hooks/${hookFile}`, rawHook, 0o755);
+    }
   }
 
   writeFile('.agents/rules/cognitive-language-protocol.md', `# Cognitive Language Protocol\n- Inbound: Understand in the user's native language.\n- Core Reasoning: Deliberate, plan, and inspect code in concise technical English.\n- Outbound: Deliver summaries and reports in the user's language.\n- Zero Theatrical Filler: Never add roleplay dialogue even when AGENT_THEME=naval or AGENT_THEME=local is active.\n`);
@@ -483,7 +500,8 @@ function emitHooksAndRules(writeFile, cliRoot, ctx) {
     const srcRule = path.join(cliRoot, '.agents', 'rules', ruleName);
     writeFile(`.agents/rules/${ruleName}`, fs.existsSync(srcRule) ? fs.readFileSync(srcRule, 'utf-8') : fallback);
   }
-  emitFrameworkLock(writeFile, cliRoot);
+  const issVersion = emitFrameworkLock(writeFile, cliRoot);
+  return { issVersion, hookChecksums };
 }
 
 /** @param {WriteFileFn} writeFile @param {string} srcSkillDir @param {string} skillName @param {string} projectName */
@@ -554,36 +572,60 @@ function emitSkillsAndRoles({ writeFile, cliRoot, root, ctx, profile, options })
   }
 }
 
+/** @param {string} relPath @returns {'managed' | 'merge' | 'preserve-user'} */
+function resolveFileOwnership(relPath) {
+  if (relPath === '.agents/instincts.md' || relPath.startsWith('docs/designs/')) return 'preserve-user';
+  if (relPath.startsWith('.git/hooks/') || relPath === '.agents/hooks.json') return 'merge';
+  return 'managed';
+}
+
+/** @param {string} existingRaw @param {string} incomingRaw @returns {string} */
+function mergeHooksJsonContent(existingRaw, incomingRaw) {
+  try {
+    const existing = JSON.parse(existingRaw);
+    const incoming = JSON.parse(incomingRaw);
+    if (!Array.isArray(existing?.hooks) || !Array.isArray(incoming?.hooks)) return incomingRaw;
+    const incomingNames = new Set(incoming.hooks.map((/** @type {{ name?: string }} */ h) => h?.name).filter(Boolean));
+    const customHooks = existing.hooks.filter((/** @type {{ name?: string }} */ h) => h?.name && !incomingNames.has(h.name));
+    return JSON.stringify({ ...incoming, hooks: [...incoming.hooks, ...customHooks] }, null, 2);
+  } catch { /* fallback: invalid existing hooks.json replaced by incoming */
+    return incomingRaw;
+  }
+}
+
 /**
- * Emits full governance architecture into target project.
+ * Emits full governance architecture transactionally with conflict detection and rollback.
  * @param {string} targetDir
  * @param {Partial<import('../types/index.d.ts').AdvisorAnswers> | import('../types/index.d.ts').ProjectProfile} [profile] Detected profile & user choices
  * @param {Partial<import('../types/index.d.ts').FleetConfig>} [fleetPlan] Fleet allocation
  * @param {Partial<import('../types/index.d.ts').McpPlan>} [mcpPlan] MCP triad plan
  * @param {import('../types/index.d.ts').GenerateOptions} [options] Execution options
- * @returns {string[]} List of generated files
  */
-export function generateGovernanceArchitecture(targetDir, profile = {}, fleetPlan = {}, mcpPlan = {}, options = {}) {
+export function generateGovernanceArchitectureWithReport(targetDir, profile = {}, fleetPlan = {}, mcpPlan = {}, options = {}) {
   const root = path.resolve(targetDir);
-  /** @type {string[]} */
-  const created = [];
   const isDryRun = Boolean(options.dryRun);
+  /** @type {import('./transaction.js').FileOperation[]} */
+  const operations = [];
 
   /** @type {WriteFileFn} */
   const writeFile = (relPath, content, mode) => {
-    created.push(relPath);
-    if (isDryRun) return;
-
-    const full = path.join(root, relPath);
-    const parent = path.dirname(full);
-    if (!fs.existsSync(parent)) {
-      fs.mkdirSync(parent, { recursive: true });
-    }
-    fs.writeFileSync(full, content.trim() + '\n', mode ? { mode, encoding: 'utf-8' } : 'utf-8');
+    const ownership = resolveFileOwnership(relPath);
+    const mergeFn = relPath === '.agents/hooks.json'
+      ? mergeHooksJsonContent
+      : relPath.startsWith('.git/hooks/')
+        ? (/** @type {string} */ ex, /** @type {string} */ inc) => mergeManagedGitHook(ex, inc)
+        : undefined;
+    operations.push({ relPath, content, mode, ownership, mergeFn });
   };
 
-  const cliRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+  const cliRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const ctx = resolveProjectContext(root, profile, options);
+  const existingManifest = readGovernanceManifest(root);
+  /** @type {Record<string, string>} */
+  const previousChecksums = {};
+  for (const [k, v] of Object.entries(existingManifest?.managedFiles || {})) {
+    if (v && v.sha256) previousChecksums[k] = v.sha256;
+  }
 
   // 1. Project Context Memory (.agents/project-context.json)
   writeFile('.agents/project-context.json', JSON.stringify({
@@ -609,7 +651,7 @@ export function generateGovernanceArchitecture(targetDir, profile = {}, fleetPla
   }, null, 2));
 
   // 2. Hooks, .env, Rules, Skills, Roles & Instincts
-  emitHooksAndRules(writeFile, cliRoot, ctx);
+  const { issVersion, hookChecksums } = emitHooksAndRules(writeFile, cliRoot, ctx);
   emitSkillsAndRoles({ writeFile, cliRoot, root, ctx, profile, options });
 
   // 3. Multi-AI Contracts (Agents.md, CLAUDE.md, .cursorrules, .windsurfrules)
@@ -689,20 +731,75 @@ echo "MCP Triad indexed and ready."
   // 7. Git Pre-Commit, Commit-Msg & Post-Commit Hook Auto-Arming
   const gitHooksDir = path.join(root, '.git', 'hooks');
   if (fs.existsSync(gitHooksDir)) {
-    try {
-      const hookPairs = [
-        ['pre-commit', buildPreCommitHookContent()],
-        ['commit-msg', buildCommitMsgHookContent()],
-        ['post-commit', buildPostCommitHookContent()]
-      ];
-      for (const [hookName, hookBody] of hookPairs) {
-        created.push(`.git/hooks/${hookName}`);
-        if (!isDryRun) fs.writeFileSync(path.join(gitHooksDir, hookName), hookBody, { mode: 0o755 });
-      }
-    } catch {
-      /* fallback: skip git hook write if .git permissions are restricted */
+    writeFile('.git/hooks/pre-commit', buildPreCommitHookContent(), 0o755);
+    writeFile('.git/hooks/commit-msg', buildCommitMsgHookContent(), 0o755);
+    writeFile('.git/hooks/post-commit', buildPostCommitHookContent(), 0o755);
+  }
+
+  // 8. Build skillsRegistry & Declarative Governance Manifest (.agents/governance.manifest.json)
+  /** @type {Record<string, import('../types/index.d.ts').SkillProvenanceEntry>} */
+  const skillsRegistry = {};
+  const nowIso = new Date().toISOString();
+  for (const op of operations) {
+    const m = op.relPath.match(/^\.agents\/skills\/([^/]+)\/SKILL\.md$/);
+    if (m) {
+      skillsRegistry[m[1]] = {
+        origin: 'bundled',
+        sha256: computeSha256(op.content.trimEnd() + '\n'),
+        trustLevel: 'trusted',
+        auditedAt: nowIso
+      };
     }
   }
 
-  return created;
+  /** @type {Record<string, import('../types/index.d.ts').ManagedFileEntry>} */
+  const plannedManaged = {};
+  for (const op of operations) {
+    plannedManaged[op.relPath] = {
+      sha256: computeSha256(op.content.trimEnd() + '\n'),
+      ownership: op.ownership || 'managed',
+      updatedAt: nowIso
+    };
+  }
+
+  const manifest = buildGovernanceManifest({
+    ctx,
+    profile: /** @type {Partial<import('../types/index.d.ts').ProjectProfile>} */ (profile),
+    fleetPlan,
+    issVersion,
+    hookChecksums,
+    managedFiles: plannedManaged,
+    skillsRegistry
+  });
+  writeFile('.agents/governance.manifest.json', JSON.stringify(manifest, null, 2));
+
+  const txResult = executeTransaction(root, operations, {
+    previousChecksums,
+    force: options.force,
+    dryRun: isDryRun,
+    validate: () => {
+      for (const jsonRel of ['.agents/governance.manifest.json', '.agents/hooks.json', '.mcp/mcp-servers.config.json']) {
+        const full = path.join(root, jsonRel);
+        if (fs.existsSync(full)) JSON.parse(fs.readFileSync(full, 'utf-8'));
+      }
+    }
+  });
+
+  return {
+    files: operations.map(o => o.relPath),
+    ...txResult
+  };
+}
+
+/**
+ * Emits full governance architecture into target project.
+ * @param {string} targetDir
+ * @param {Partial<import('../types/index.d.ts').AdvisorAnswers> | import('../types/index.d.ts').ProjectProfile} [profile] Detected profile & user choices
+ * @param {Partial<import('../types/index.d.ts').FleetConfig>} [fleetPlan] Fleet allocation
+ * @param {Partial<import('../types/index.d.ts').McpPlan>} [mcpPlan] MCP triad plan
+ * @param {import('../types/index.d.ts').GenerateOptions} [options] Execution options
+ * @returns {string[]} List of generated/planned files
+ */
+export function generateGovernanceArchitecture(targetDir, profile = {}, fleetPlan = {}, mcpPlan = {}, options = {}) {
+  return generateGovernanceArchitectureWithReport(targetDir, profile, fleetPlan, mcpPlan, options).files;
 }

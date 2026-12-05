@@ -12,13 +12,14 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import process from 'node:process';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { getHookLabel } from './theme-loader.js';
 import { evaluateSecurity } from './pre-tool-shell-guard.js';
 import { verifySkillIntegrity } from './skill-security-scanner.js';
 import { appendAuditLog } from './audit-log-writer.js';
-import { hasUiSurface } from './pre-commit-style-guard.js';
+import { isDirectExecution, findBinaryOnPath, checkNodeCveBaseline, hasUiSurface } from './policy-loader.js';
 
 export const DEFAULT_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 export const MOBILE_ONLY_HOOKS = new Set(['app-store-compliance-guard.js']);
@@ -204,7 +205,7 @@ function runSecurityGates(quarantinedDir) {
     return { passed: false, reason: err instanceof Error ? err.message : String(err) };
   }
   const semRule = fs.existsSync(path.join(quarantinedDir, '.semgrep.yml')) ? path.join(quarantinedDir, '.semgrep.yml') : path.join(quarantinedDir, '.agents/rules/semgrep-governance.yml');
-  if (fs.existsSync(semRule) && spawnSync('which', ['semgrep'], { encoding: 'utf-8' }).status === 0) {
+  if (fs.existsSync(semRule) && findBinaryOnPath('semgrep')) {
     const sem = spawnSync('semgrep', ['scan', '--config', semRule, '--error', '--disable-version-check', '--metrics=off', quarantinedDir], { encoding: 'utf-8', timeout: 15000 });
     if (sem.status !== 0) return { passed: false, reason: 'Semgrep AST scan reported blocking findings.' };
   }
@@ -217,9 +218,9 @@ function runSecurityGates(quarantinedDir) {
       if (!res.passed || res.score < 85) return { passed: false, reason: `Skill '${entry}' failed integrity score (${res.score}/100).` };
     }
   }
-  const [maj, min, pat] = process.version.replace(/^v/, '').split('.').map(n => parseInt(n, 10) || 0);
-  if ((maj === 18 && (min < 20 || (min === 20 && pat < 4))) || (maj === 20 && (min < 15 || (min === 15 && pat < 1))) || (maj === 22 && (min < 4 || (min === 4 && pat < 1)))) {
-    return { passed: false, reason: `Host Node.js runtime (${process.version}) is below CVE baseline.` };
+  const cve = checkNodeCveBaseline(process.version);
+  if (!cve.ok) {
+    return { passed: false, reason: cve.details };
   }
   return { passed: true };
 }
@@ -290,6 +291,22 @@ function applyQuarantinedUpdate(root, quarantineDir, meta) {
   mergeHooksJson(path.join(quarantineDir, '.agents', 'hooks.json'), path.join(localAgents, 'hooks.json'), { targetDir: root, isMobile, hasUi });
   const lockData = { framework: meta.framework, version: meta.upstreamVersion, source: meta.sourceInfo.isLocal ? meta.sourceInfo.source : undefined, updatedAt: new Date().toISOString(), installedAt: meta.installedAt || new Date().toISOString(), securityAudit: 'PASSED_QUADRUPLE_GATE', autoUpdated: true };
   fs.writeFileSync(path.join(localAgents, 'framework-lock.json'), JSON.stringify(lockData, null, 2) + '\n', 'utf-8');
+  const manifestPath = path.join(localAgents, 'governance.manifest.json');
+  const existingManifest = readJsonSafe(manifestPath);
+  if (existingManifest && existingManifest.contract?.stngRuntime) {
+    /** @type {Record<string, string>} */
+    const hookChecksums = {};
+    const hooksDir = path.join(localAgents, 'hooks');
+    if (fs.existsSync(hooksDir)) {
+      for (const f of fs.readdirSync(hooksDir)) {
+        if (f.endsWith('.js')) hookChecksums[f] = crypto.createHash('sha256').update(fs.readFileSync(path.join(hooksDir, f))).digest('hex');
+      }
+    }
+    existingManifest.contract.issVersion = meta.upstreamVersion;
+    existingManifest.contract.stngRuntime.deployedVersion = meta.upstreamVersion;
+    existingManifest.contract.stngRuntime.hookChecksums = hookChecksums;
+    fs.writeFileSync(manifestPath, JSON.stringify(existingManifest, null, 2) + '\n', 'utf-8');
+  }
   try {
     for (const h of ['pre-tool-shell-guard.js', 'post-edit-policy-check.js', 'post-edit-legal-check.js', ...(isMobile ? ['app-store-compliance-guard.js'] : []), ...(hasUi ? ['pre-commit-style-guard.js'] : [])]) {
       const hp = path.join(localAgents, 'hooks', h);
@@ -424,4 +441,4 @@ async function runCli() {
   process.exit(res.status === 'blocked' || res.status === 'rollback' ? 1 : 0);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) runCli();
+if (isDirectExecution(import.meta.url)) runCli();

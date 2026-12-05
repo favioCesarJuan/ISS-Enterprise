@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { getHookLabel } from './theme-loader.js';
+import { isDirectExecution } from './policy-loader.js';
 
 const legalLabel = () => getHookLabel('legal');
 const simLabel = () => getHookLabel('sim');
@@ -320,6 +321,6 @@ function runCli() {
   process.exit(totalIssues.some(i => i.severity === 'ERROR') ? 1 : 0);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) {
+if (isDirectExecution(import.meta.url)) {
   runCli();
 }

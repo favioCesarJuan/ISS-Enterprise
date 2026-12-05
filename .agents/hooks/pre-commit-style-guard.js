@@ -16,23 +16,15 @@ import path from 'node:path';
 import process from 'node:process';
 import { execFileSync } from 'node:child_process';
 import { getHookLabel } from './theme-loader.js';
+import { isDirectExecution, loadEffectivePolicy, hasUiSurface } from './policy-loader.js';
+
+export { hasUiSurface };
 
 const styleLabel = () => getHookLabel('policy');
 
 const STYLE_UI_EXT_RE = /\.(?:css|scss|sass|less|tsx|jsx|vue|svelte|astro|html)$/i;
 const CSS_ONLY_EXT_RE = /\.(?:css|scss|sass|less)$/i;
 const MARKUP_EXT_RE = /\.(?:tsx|jsx|vue|svelte|astro|html)$/i;
-
-const UI_DEPS = new Set([
-  'react', 'react-dom', 'next', 'astro', 'vue', 'svelte', 'expo', 'react-native',
-  'vite', 'tailwindcss', '@tailwindcss/vite', '@tailwindcss/postcss', 'nativewind',
-  '@angular/core', 'solid-js', 'preact', '@tauri-apps/api'
-]);
-
-const UI_DIR_HINTS = [
-  'apps/web', 'apps/landing', 'apps/mobile', 'apps/extension', 'apps/desktop',
-  'src/components', 'src/pages', 'src/app', 'components', 'pages', 'app'
-];
 
 const IGNORE_SCAN_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.next', '.astro', '.expo', 'coverage', '.agents']);
 
@@ -44,72 +36,9 @@ const IGNORE_SCAN_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.nex
  * @property {number} [line]
  */
 
-/** @param {string} filePath @returns {any | null} */
-function readJsonSafe(filePath) {
-  try {
-    if (!fs.existsSync(filePath)) return null;
-    return JSON.parse(fs.readFileSync(filePath, 'utf-8'));
-  } catch {
-    return null;
-  }
-}
-
-/** @param {string} rootDir @returns {boolean} */
-function hasUiDependencies(rootDir) {
-  const pkg = readJsonSafe(path.join(rootDir, 'package.json'));
-  if (!pkg) return false;
-  const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
-  return Object.keys(deps).some((dep) => UI_DEPS.has(dep));
-}
-
-/**
- * Determines whether a project has a UI/UX surface.
- * @param {string} [rootDir]
- * @returns {boolean}
- */
-export function hasUiSurface(rootDir = process.cwd()) {
-  const root = path.resolve(rootDir);
-  if (hasUiDependencies(root)) return true;
-
-  for (const rel of UI_DIR_HINTS) {
-    if (fs.existsSync(path.join(root, rel))) return true;
-  }
-
-  for (const parent of ['apps', 'packages']) {
-    const pDir = path.join(root, parent);
-    if (!fs.existsSync(pDir) || !fs.statSync(pDir).isDirectory()) continue;
-    for (const ent of fs.readdirSync(pDir, { withFileTypes: true })) {
-      if (ent.isDirectory() && hasUiDependencies(path.join(pDir, ent.name))) return true;
-    }
-  }
-
-  // Fallback: check top-level src/ or public/ for style/UI files
-  for (const dir of ['src', 'public']) {
-    const target = path.join(root, dir);
-    if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) continue;
-    try {
-      const entries = fs.readdirSync(target, { recursive: true });
-      for (const entry of entries) {
-        if (STYLE_UI_EXT_RE.test(String(entry))) return true;
-      }
-    } catch {
-      /* ignore unreadable directory */
-    }
-  }
-
-  return false;
-}
-
 /** @param {string} rootDir @returns {boolean} */
 function isTailwindAllowed(rootDir) {
-  if (process.env.ALLOW_TAILWIND === 'true') return true;
-  const envPath = path.join(rootDir, '.agents', '.env');
-  if (!fs.existsSync(envPath)) return false;
-  try {
-    return /^ALLOW_TAILWIND\s*=\s*true\b/m.test(fs.readFileSync(envPath, 'utf-8'));
-  } catch {
-    return false;
-  }
+  return loadEffectivePolicy(rootDir).allowTailwind;
 }
 
 /** @param {string} content @param {number} index @returns {number} */
@@ -574,7 +503,7 @@ function main() {
   process.exit(0);
 }
 
-const isEntrypoint = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname);
+const isEntrypoint = isDirectExecution(import.meta.url);
 if (isEntrypoint) {
   main();
 }

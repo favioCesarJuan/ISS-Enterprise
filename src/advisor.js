@@ -504,6 +504,17 @@ export function getTailoredQuestions(detectedProfile = {}) {
     ]
   });
 
+  const unconfirmedTech = (detectedProfile.techInventory || []).filter(t => t.status === 'detected' || t.status === 'inferred');
+  if (unconfirmedTech.length > 0) {
+    const names = unconfirmedTech.map(t => `${t.id} (${t.status})`).join(', ');
+    questions.push({
+      id: 'stack_confirmation',
+      type: 'text',
+      title: `🔍 Tecnologías detectadas/inferidas (${names}). Pulsa Enter para confirmarlas todas, o indica cuáles marcar como obsoletas (ej. "deprecated: react"):`,
+      defaultValue: 'confirm-all'
+    });
+  }
+
   return questions;
 }
 
@@ -687,6 +698,16 @@ export async function runLifecycleAdvisor(targetDir = process.cwd(), options = {
   }
   const outFile = path.join(agentsDir, 'project-profile.json');
   fs.writeFileSync(outFile, JSON.stringify(profile, null, 2), 'utf-8');
+  const manifestPath = path.join(agentsDir, 'governance.manifest.json');
+  if (fs.existsSync(manifestPath)) {
+    try {
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
+      if (manifest?.project) {
+        manifest.project.lifecycle = chosenStage;
+        fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf-8');
+      }
+    } catch { /* fallback: unreadable manifest */ }
+  }
   console.log(`\n\x1b[32m✔ Perfil de ciclo de vida guardado en:\x1b[0m \x1b[36m${outFile}\x1b[0m\n`);
   return profile;
 }

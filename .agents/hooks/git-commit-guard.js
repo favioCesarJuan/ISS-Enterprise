@@ -14,6 +14,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { execFileSync } from 'node:child_process';
 import { getHookLabel } from './theme-loader.js';
+import { isDirectExecution, loadEffectivePolicy } from './policy-loader.js';
 
 const commitLabel = () => getHookLabel('commit');
 const simLabel = () => getHookLabel('sim');
@@ -72,7 +73,7 @@ function parseRawCommitMessage(rawMessage = '') {
  * @param {{ rigidity?: string }} [options]
  */
 export function validateCommitMessage(rawMessage = '', options = {}) {
-  const rigidity = String(options.rigidity || process.env.SHIELD_RIGIDITY || 'standard').toLowerCase();
+  const rigidity = loadEffectivePolicy(process.cwd(), { rigidity: options.rigidity }).rigidity;
   const { header, body } = parseRawCommitMessage(rawMessage);
   /** @type {string[]} */
   const errors = [];
@@ -310,6 +311,6 @@ function handleCliExecution() {
   });
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) {
+if (isDirectExecution(import.meta.url)) {
   handleCliExecution();
 }

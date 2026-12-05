@@ -64,6 +64,25 @@ export interface TechStackFlags {
   hasBiome: boolean;
 }
 
+export type TechConfidenceStatus = 'detected' | 'confirmed' | 'inferred' | 'active' | 'deprecated';
+
+export interface TechInventoryEntry {
+  id: string;
+  status: TechConfidenceStatus;
+  confidence: number;
+  sources: string[];
+  scopes: string[];
+}
+
+export interface WorkspaceUnit {
+  relPath: string;
+  name: string;
+  techIds: string[];
+  stylingStrategy: string;
+  isMobile: boolean;
+  isUi: boolean;
+}
+
 export interface ProjectProfile {
   archetype: string;
   exists?: boolean;
@@ -74,6 +93,9 @@ export interface ProjectProfile {
   stylingStrategy?: string;
   detectedFrameworks?: string[];
   mobileTargets?: string[];
+  techInventory?: TechInventoryEntry[];
+  workspaces?: WorkspaceUnit[];
+  confidenceSummary?: Record<TechConfidenceStatus, number>;
 }
 
 export interface VerificationCommands {
@@ -203,9 +225,25 @@ export interface FleetModelAssignment {
   };
 }
 
+export type ProviderAvailabilityStatus = 'CONFIGURED' | 'DETECTED_LOCAL' | 'UNCONFIGURED';
+export type ModelValidationStatus = 'UNVERIFIED' | 'VALIDATED' | 'FAILED';
+
+export interface ProviderStateEntry {
+  status: ProviderAvailabilityStatus;
+  envKey: string;
+  validationStatus: ModelValidationStatus;
+  availableModels: string[];
+}
+
 export interface FleetProfile {
   detectedProviders: string[];
   hasLocalRunner: boolean;
+  configuredProviders?: string[];
+  recommendedProviders?: string[];
+  fallbackUsed?: boolean;
+  providerStates?: Record<string, ProviderStateEntry>;
+  registryVersion?: string;
+  registrySource?: string;
 }
 
 export interface FleetConfig {
@@ -285,6 +323,14 @@ export interface SpecFrontmatterMeta {
   reviewer: string | null;
   updated: string | null;
   target_files: string[];
+  test_files?: string[];
+  verification_commands?: string[];
+}
+
+export interface SpecRequirementItem {
+  id: string;
+  text: string;
+  checked: boolean;
 }
 
 export interface SpecFileReport {
@@ -295,11 +341,19 @@ export interface SpecFileReport {
   referencedFiles: string[];
   missingSections: string[];
   mtimeMs: number;
+  requirements?: SpecRequirementItem[];
+  testLinkage?: {
+    declared: number;
+    existing: number;
+    missing: string[];
+    unlinkedTargets: string[];
+  };
 }
 
 export interface SpecAuditOptions {
   staleThresholdMs?: number;
   staleDraftMs?: number;
+  runTests?: boolean;
 }
 
 export interface SpecDriftReport {
@@ -309,6 +363,8 @@ export interface SpecDriftReport {
   passed: string[];
   warnings: string[];
   failures: string[];
+  notVerified?: string[];
+  testExecutions?: Array<{ spec: string; command: string; passed: boolean; exitCode: number }>;
 }
 
 export interface CreateSpecOptions {
@@ -327,9 +383,52 @@ export interface CreateSpecResult {
   content: string;
 }
 
+export type CheckStatus = 'PASS' | 'WARNING' | 'FAIL' | 'NOT_VERIFIED';
+export type CheckMaturity = 'ABSENT' | 'PRESENT' | 'VALID' | 'EFFECTIVE';
+
+export interface AuditCheckItem {
+  id: string;
+  area: string;
+  status: CheckStatus;
+  maturity?: CheckMaturity;
+  message: string;
+  remediation?: string;
+}
+
+export interface AuditAreaSummary {
+  area: string;
+  label: string;
+  status: CheckStatus;
+  passed: number;
+  warnings: number;
+  failures: number;
+  notVerified: number;
+}
+
 export type AuditOptions = SpecAuditOptions & {
   strictAppStore?: boolean;
+  verifyHooks?: boolean;
+  fast?: boolean;
+  strictUnverified?: boolean;
+  runSpecTests?: boolean;
 };
+
+export interface AuditReport {
+  targetDir: string;
+  passed: string[];
+  warnings: string[];
+  failures: string[];
+  notVerified?: string[];
+  checks?: AuditCheckItem[];
+  areas?: AuditAreaSummary[];
+  score?: number;
+  scoreBreakdown?: {
+    maxPoints: number;
+    earnedPoints: number;
+  };
+  mode?: 'standard' | 'fast';
+  ok: boolean;
+}
 
 export interface MobileAppTarget {
   relPath: string;
@@ -377,12 +476,109 @@ export interface AppStoreAuditReport {
   deepResults: Array<{ target: string; status: number; critical: number; high: number; medium: number; verdictLine: string }>;
 }
 
-export interface AuditReport {
-  targetDir: string;
-  passed: string[];
+export interface ManagedFileEntry {
+  sha256: string;
+  ownership: 'managed' | 'merge' | 'preserve-user';
+  updatedAt: string;
+}
+
+export interface SkillProvenanceEntry {
+  origin: 'bundled' | 'custom' | 'external';
+  sha256: string;
+  trustLevel: 'trusted' | 'quarantined' | 'unverified';
+  auditedAt: string;
+}
+
+export interface StngRuntimeContract {
+  engine: string;
+  protocolVersion: string;
+  minCompatibleVersion: string;
+  deployedVersion: string;
+  hookChecksums: Record<string, string>;
+}
+
+export interface GovernanceManifest {
+  schemaVersion: string;
+  generatedAt: string;
+  contract: {
+    name: string;
+    version: string;
+    issVersion: string;
+    stngRuntime: StngRuntimeContract;
+  };
+  project: {
+    name: string;
+    archetype: string;
+    lifecycle: string;
+    domain: string;
+    summary: string;
+    invariants: string;
+    nonGoals: string;
+    architecturePattern: string;
+    fileDistribution: string;
+    interviewCompleted: boolean;
+  };
+  stack: {
+    stylingStrategy: string;
+    allowTailwind: boolean;
+    isMonorepo: boolean;
+    isHeadless: boolean;
+    hasMobileApp: boolean;
+    hasUiSurface: boolean;
+    codingStyles: string;
+    inventory: TechInventoryEntry[];
+  };
+  verification: VerificationCommands;
+  governance: {
+    theme: ThemeMode;
+    rigidity: RigidityLevel;
+    autoUpdate: boolean;
+    security: {
+      shellGuard: RigidityLevel;
+      skillScanning: string;
+      secretScanning: string;
+      semgrep: string;
+    };
+  };
+  agents: {
+    dominantProvider: string;
+    fallbackUsed: boolean;
+    coldReview: {
+      enabled: boolean;
+      crossModelPreferred: boolean;
+      crossModelActive: boolean;
+      zeroContext: boolean;
+      readOnly: boolean;
+      authorProvider: string;
+      reviewerProvider: string;
+      criticModel: string;
+      paraphraseModel: string;
+    };
+  };
+  managedFiles: Record<string, ManagedFileEntry>;
+  skillsRegistry: Record<string, SkillProvenanceEntry>;
+}
+
+export interface ContractCompatibilityResult {
+  compatible: boolean;
+  reason?: string;
   warnings: string[];
-  failures: string[];
-  ok: boolean;
+  driftedHooks: string[];
+}
+
+export interface ColdReviewPacket {
+  isolationMode: 'ZERO_CONTEXT_READ_ONLY';
+  specPath: string;
+  specContent: string;
+  meta: SpecFrontmatterMeta;
+  targetDiffs: Record<string, string>;
+  testFiles: Record<string, string>;
+  driftReport: SpecDriftReport;
+  promptContract: {
+    readOnly: boolean;
+    zeroContext: boolean;
+    requiredVerdictFormat: string;
+  };
 }
 
 export interface LegalRule {
@@ -451,6 +647,7 @@ export interface ScaffoldOptions {
   file_distribution?: string;
   distribution?: string;
   projectName?: string;
+  useOfficialCli?: boolean;
 }
 
 export interface UpdaterOptions {

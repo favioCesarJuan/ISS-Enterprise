@@ -1,5 +1,6 @@
 {
   "version": "2.0.0",
+  "contractVersion": "1.0.0",
   "engine": "stng-governance-core",
   "theme": "standard",
   "description": "Deterministic Model Hooks Configuration",

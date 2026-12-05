@@ -7,6 +7,7 @@ import process from 'node:process';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { getHookLabel } from './theme-loader.js';
 import { verifySkillIntegrity } from './skill-security-scanner.js';
+import { isDirectExecution } from './policy-loader.js';
 
 const storeLabel = () => getHookLabel('appstore');
 const simLabel = () => getHookLabel('sim');
@@ -385,4 +386,4 @@ async function runCli() {
   console.log(JSON.stringify(rep, null, 2));
   process.exit(!rep.ok && !args.includes('--no-exit') ? 1 : 0);
 }
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) runCli();
+if (isDirectExecution(import.meta.url)) runCli();

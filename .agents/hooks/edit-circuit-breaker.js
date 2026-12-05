@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { getHookLabel } from './theme-loader.js';
+import { isDirectExecution } from './policy-loader.js';
 
 const WINDOW_MS = 10 * 60 * 1000; // 10 minutes window
 const MAX_CHURN_THRESHOLD = 5;    // Maximum edits allowed per file within window
@@ -115,7 +116,7 @@ export function evaluateCircuit(payload = {}, options = {}) {
   return { allowed: true, count };
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) {
+if (isDirectExecution(import.meta.url)) {
   if (process.argv.includes('--reset')) {
     resetCircuit();
     console.log(`${guardLabel()}: State reset successfully. Counters cleared.`);

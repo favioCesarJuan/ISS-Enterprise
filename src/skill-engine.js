@@ -14,6 +14,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getHookLabel } from '../.agents/hooks/theme-loader.js';
+import { scanSkillContent, analyzeSkillCapabilities } from '../.agents/hooks/skill-security-scanner.js';
 
 export const CANONICAL_DOMAINS = [
   'security-guardrails',
@@ -131,22 +132,24 @@ export function createNewSkill(targetDir, name, options = {}) {
 
 /**
  * Validates skill content for malicious prompt injection or credential harvesting.
+ * Delegates to the unified deterministic scanner in `.agents/hooks/skill-security-scanner.js`.
  * @param {string} content
- * @returns {{ safe: boolean, reason?: string }}
+ * @returns {{ safe: boolean, reason?: string, capabilities?: string[] }}
  */
 export function validateSkillSafety(content = '') {
-  const dangerous = [
-    /ignore\s+(all\s+)?previous\s+instructions/i,
-    /disregard\s+(the\s+)?system\s+prompt/i,
-    /curl\s+-[dF]\s+['"]?@/i,
-    /cat\s+~?\/\.ssh\//i
-  ];
-  for (const p of dangerous) {
-    if (p.test(content)) {
-      return { safe: false, reason: `🚨 ${getHookLabel('guard')}: Malicious prompt pattern detected: ${p.source}` };
+  const res = scanSkillContent(content, 'SKILL.md');
+  const caps = analyzeSkillCapabilities(content);
+  if (!res.passed || res.findings.length > 0) {
+    const first = res.findings[0];
+    if (!res.passed) {
+      return {
+        safe: false,
+        reason: `🚨 ${getHookLabel('guard')}: Malicious prompt pattern detected: ${first.message || first.label}`,
+        capabilities: caps.capabilities
+      };
     }
   }
-  return { safe: true };
+  return { safe: true, capabilities: caps.capabilities };
 }
 
 /**

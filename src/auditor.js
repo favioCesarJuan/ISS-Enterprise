@@ -1,25 +1,33 @@
 /**
  * ==============================================================================
- * 🩺 ISS-ENTERPRISE: GOVERNANCE DRIFT AUDITOR & HEALTH CHECKER
+ * 🩺 ISS-ENTERPRISE: GOVERNANCE DRIFT AUDITOR & HEALTH SCORECARD
  * ==============================================================================
  * Verifies active project alignment against generated governance contracts:
- * - Integrity of .agents/hooks.json and executable shields
- * - Verification of git pre-commit shield binding
- * - Drift detection on package.json dependencies vs styling policies
- * - Skills structure and validation (SKILL.md existence)
- * - Knowledge graph and MCP configuration presence
+ * - Manifest & ISS-STNG contract compatibility + hook SHA-256 integrity
+ * - Hook maturity (PRESENT -> VALID -> EFFECTIVE)
+ * - Deterministic skill security & provenance verification
+ * - Explicit 4-state results (PASS, WARNING, FAIL, NOT_VERIFIED) + 0-100 score
  * ==============================================================================
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
-import { spawnSync } from 'node:child_process';
 import { auditSpecDrift } from './spec-checker.js';
 import { auditProjectLegalCompliance } from '../.agents/hooks/post-edit-legal-check.js';
 import { auditAppStoreCompliance } from '../.agents/hooks/app-store-compliance-guard.js';
+import { findBinaryOnPath, checkNodeCveBaseline, loadEffectivePolicy } from '../.agents/hooks/policy-loader.js';
+import { readGovernanceManifest } from './manifest.js';
+import { detectAvailableFleet } from './fleet-manager.js';
+import {
+  auditManifestAndContract,
+  auditHookExecution,
+  auditSkillsSecurityAndProvenance,
+  auditMcpConfig,
+  auditProductionConfigHygiene,
+  computeAuditAreasAndScore
+} from './auditor-checks.js';
 
-// ANSI terminal colors
 const c = {
   reset: '\x1b[0m',
   bold: '\x1b[1m',
@@ -32,397 +40,236 @@ const c = {
 };
 
 /**
- * @param {string} mcpConfigFile
- * @param {(msg: string) => void} logPass
- * @param {(msg: string) => void} logWarn
- * @param {(msg: string) => void} logFail
- */
-function auditMcpConfig(mcpConfigFile, logPass, logWarn, logFail) {
-  if (!fs.existsSync(mcpConfigFile)) {
-    logWarn('No .mcp/mcp-servers.config.json found. Run `iss mcps` to provision sensor triad.');
-    return;
-  }
-  try {
-    const mcpConfig = JSON.parse(fs.readFileSync(mcpConfigFile, 'utf-8'));
-    const servers = mcpConfig.mcpServers || {};
-    const serverNames = Object.keys(servers);
-    logPass(`MCP Configuration verified: ${serverNames.length} server(s) configured (${serverNames.join(', ')}).`);
-
-    for (const [name, srv] of Object.entries(servers)) {
-      const cmdStr = `${srv.command || ''} ${(srv.args || []).join(' ')}`;
-      if (/\brm\s+-[rR]f|\bcurl\b.*\|\s*sh|\bchmod\s+777/i.test(cmdStr)) {
-        logFail(`AgentShield Warning: Insecure command pattern detected in MCP server '${name}': ${cmdStr}`);
-      }
-      if (!srv.env) continue;
-      for (const [envVar, envVal] of Object.entries(srv.env)) {
-        if (/ghp_[a-zA-Z0-9]{30,}|sk-[a-zA-Z0-9]{20,}/.test(String(envVal))) {
-          logFail(`AgentShield Warning: Plaintext secret detected in MCP server '${name}' env (${envVar}). Use environment variables.`);
-        }
-      }
-    }
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    logFail(`MCP configuration file .mcp/mcp-servers.config.json is corrupted: ${msg}`);
-  }
-}
-
-const CLIENT_SECRET_ENV_REGEX = /\b(?:VITE|NEXT_PUBLIC|PUBLIC)_[A-Z0-9_]*(?:SECRET|SERVICE_ROLE|PRIVATE_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|STRIPE_SECRET|RESEND_API_KEY|SMTP_PASS)[A-Z0-9_]*\b/i;
-const PROD_SOURCEMAP_REGEX = /\b(?:productionBrowserSourceMaps|sourcemap)\s*:\s*true\b/;
-
-/**
- * Audits env files and bundler configs for client-exposed secrets or enabled prod source maps.
- * @param {string} root
- * @param {(msg: string) => void} logPass
- * @param {(msg: string) => void} logWarn
- * @param {(msg: string) => void} logFail
- */
-function auditProductionConfigHygiene(root, logPass, logWarn, logFail) {
-  const gitignorePath = path.join(root, '.gitignore');
-  const gitignoreText = fs.existsSync(gitignorePath) ? fs.readFileSync(gitignorePath, 'utf-8') : '';
-  for (const sensitiveEnv of ['.env.local', '.env.production']) {
-    if (fs.existsSync(path.join(root, sensitiveEnv)) && !gitignoreText.includes('.env')) {
-      logFail(`AgentShield Alert: ${sensitiveEnv} exists on disk without .env coverage in .gitignore.`);
-    }
-  }
-  for (const envName of ['.env', '.env.example']) {
-    const envPath = path.join(root, envName);
-    if (!fs.existsSync(envPath)) continue;
-    const strippedEnv = fs.readFileSync(envPath, 'utf-8').replace(/^\s*#.*$/gm, '');
-    if (CLIENT_SECRET_ENV_REGEX.test(strippedEnv)) {
-      logFail(`Pre-launch Security Breach (${envName}): Secret-class credential exposed in VITE_/NEXT_PUBLIC_/PUBLIC_ variable.`);
-    }
-  }
-  for (const base of ['vite.config', 'next.config']) {
-    for (const ext of ['.js', '.mjs', '.cjs', '.ts']) {
-      const cfgPath = path.join(root, `${base}${ext}`);
-      if (!fs.existsSync(cfgPath)) continue;
-      const cfgText = fs.readFileSync(cfgPath, 'utf-8').replace(/\/\/.*$/gm, '');
-      if (PROD_SOURCEMAP_REGEX.test(cfgText)) {
-        logWarn(`Pre-launch Bundle Risk (${base}${ext}): Production client source maps appear enabled.`);
-      }
-    }
-  }
-  logPass('Production config hygiene verified (no exposed client secrets or unignored env variants).');
-}
-
-/**
  * Runs a complete governance audit on a target directory.
  * @param {string} [targetDir]
  * @param {import('../types/index.d.ts').AuditOptions} [options]
- * @returns {import('../types/index.d.ts').AuditReport} Audit report { ok, passed, warnings, failures }
+ * @returns {import('../types/index.d.ts').AuditReport}
  */
 export function runGovernanceAudit(targetDir = process.cwd(), options = {}) {
   const root = path.resolve(targetDir);
-  /** @type {import('../types/index.d.ts').AuditReport} */
-  const report = {
-    targetDir: root,
-    passed: [],
-    warnings: [],
-    failures: [],
-    ok: true
+  const fastMode = Boolean(options.fast);
+  /** @type {import('../types/index.d.ts').AuditCheckItem[]} */
+  const checks = [];
+  /** @type {string[]} */
+  const passed = [];
+  /** @type {string[]} */
+  const warnings = [];
+  /** @type {string[]} */
+  const failures = [];
+  /** @type {string[]} */
+  const notVerified = [];
+
+  /** @param {import('../types/index.d.ts').AuditCheckItem} item */
+  const emit = (item) => {
+    checks.push(item);
+    if (item.status === 'PASS') passed.push(item.message);
+    else if (item.status === 'WARNING') warnings.push(item.message);
+    else if (item.status === 'FAIL') failures.push(item.message);
+    else notVerified.push(item.message);
   };
 
-  /** @param {string} msg */
-  const logPass = (msg) => report.passed.push(msg);
-  /** @param {string} msg */
-  const logWarn = (msg) => report.warnings.push(msg);
-  /** @param {string} msg */
-  const logFail = (msg) => {
-    report.failures.push(msg);
-    report.ok = false;
-  };
-
-  // 1. Check .agents root and hooks.json
   const agentsDir = path.join(root, '.agents');
-  const hooksFile = path.join(agentsDir, 'hooks.json');
-
   if (!fs.existsSync(agentsDir)) {
-    logFail('Missing .agents governance directory. Has this project been initialized with iss?');
-    return report;
+    emit({ id: 'AGENTS_DIR_MISSING', area: 'runtime_integrity', status: 'FAIL', message: 'Missing .agents governance directory. Has this project been initialized with iss?' });
+    const summary = computeAuditAreasAndScore(checks);
+    return { targetDir: root, passed, warnings, failures, notVerified, checks, ...summary, mode: fastMode ? 'fast' : 'standard', ok: false };
   }
-  logPass('Governance directory .agents exists.');
+  emit({ id: 'AGENTS_DIR_OK', area: 'runtime_integrity', status: 'PASS', message: 'Governance directory .agents exists.' });
 
-  if (!fs.existsSync(hooksFile)) {
-    logFail('Missing .agents/hooks.json contract configuration.');
-  } else {
-    try {
-      const hooksConfig = JSON.parse(fs.readFileSync(hooksFile, 'utf-8'));
-      logPass(`.agents/hooks.json is valid JSON (Engine: ${hooksConfig.engine || hooksConfig.framework || 'unknown'}).`);
+  const manifest = readGovernanceManifest(root);
+  auditManifestAndContract(root, manifest, emit);
+  auditHookExecution(root, fastMode, emit);
+  auditRuntimeAndContext(root, agentsDir, emit);
+  auditSkillsSecurityAndProvenance(root, manifest, emit);
+  auditMcpConfig(path.join(root, '.mcp', 'mcp-servers.config.json'), emit);
+  auditHygieneAndCompliance(root, agentsDir, options, emit);
+  auditSddAndFleet(root, options, emit);
 
-      // Check registered hook files
-      if (Array.isArray(hooksConfig.hooks)) {
-        for (const hook of hooksConfig.hooks) {
-          const hookRelPath = hook.path || '';
-          const hookFullPath = path.resolve(root, hookRelPath);
-          if (fs.existsSync(hookFullPath)) {
-            logPass(`Guard hook '${hook.name}' located at ${hookRelPath}`);
-          } else {
-            logFail(`Guard hook '${hook.name}' registered in hooks.json but missing on disk: ${hookRelPath}`);
-          }
-        }
-      }
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      logFail(`.agents/hooks.json is corrupted or invalid JSON: ${msg}`);
-    }
-  }
+  const summary = computeAuditAreasAndScore(checks);
+  const strictUnverified = Boolean(options.strictUnverified);
+  return {
+    targetDir: root,
+    passed,
+    warnings,
+    failures,
+    notVerified,
+    checks,
+    ...summary,
+    mode: fastMode ? 'fast' : 'standard',
+    ok: failures.length === 0 && (!strictUnverified || notVerified.length === 0)
+  };
+}
 
-  // 2. Check Git Pre-commit, Commit-Msg & Post-Commit Hook binding
-  const gitDir = path.join(root, '.git');
-  if (fs.existsSync(gitDir)) {
-    const preCommitHook = path.join(gitDir, 'hooks', 'pre-commit');
-    const gitHooksDir = path.join(agentsDir, 'git-hooks', 'pre-commit');
-    if (fs.existsSync(preCommitHook) || fs.existsSync(gitHooksDir)) {
-      logPass('Git pre-commit guard is active.');
-    } else {
-      logWarn('Git repository detected, but no pre-commit hook guard was found. Run `iss apply` to bind guards.');
-    }
-    for (const hookName of ['commit-msg', 'post-commit']) {
-      const installed = path.join(gitDir, 'hooks', hookName);
-      const bundled = path.join(agentsDir, 'git-hooks', hookName);
-      if (fs.existsSync(installed) || fs.existsSync(bundled)) {
-        logPass(`Git ${hookName} hook is active.`);
-      } else {
-        logWarn(`Git repository detected without ${hookName} hook. Run \`iss apply\` to arm Conventional Commits & daily log.`);
-      }
-    }
-  }
+/**
+ * @param {string} root
+ * @param {string} agentsDir
+ * @param {(item: import('../types/index.d.ts').AuditCheckItem) => void} emit
+ */
+function auditRuntimeAndContext(root, agentsDir, emit) {
+  const nodeBaseline = checkNodeCveBaseline(process.version);
+  emit({ id: 'NODE_CVE_BASELINE', area: 'runtime_integrity', status: nodeBaseline.status, message: nodeBaseline.details });
 
-  // 3. Inspect Styling Drift in package.json vs rules
-  const packageJsonPath = path.join(root, 'package.json');
-  const rulesPath = path.join(agentsDir, 'rules');
-  const agentsMdPath = path.join(root, 'Agents.md');
-
-  let forbidsTailwind = false;
-  if (fs.existsSync(agentsMdPath)) {
-    const agentsMdContent = fs.readFileSync(agentsMdPath, 'utf-8');
-    if (/STRICT_NO_TAILWIND|pure CSS3 & CSS Modules only/i.test(agentsMdContent)) {
-      forbidsTailwind = true;
-    }
-  }
-
-  if (fs.existsSync(packageJsonPath)) {
-    try {
-      const pkg = JSON.parse(fs.readFileSync(packageJsonPath, 'utf-8'));
-      const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
-
-      if (forbidsTailwind && (deps.tailwindcss || deps['@tailwindcss/vite'] || deps.nativewind)) {
-        logFail('Styling Policy Violation: TailwindCSS found in package.json but forbidden by project governance contract.');
-      } else {
-        logPass('package.json dependencies conform to styling governance contracts.');
-      }
-    } catch {
-      logWarn('package.json exists but could not be parsed.');
-    }
-  }
-
-  // 4. Audit Skills Directory
-  const skillsDir = path.join(agentsDir, 'skills');
-  if (fs.existsSync(skillsDir)) {
-    const skillEntries = fs.readdirSync(skillsDir, { withFileTypes: true });
-    let totalSkills = 0;
-    let validSkills = 0;
-
-    for (const entry of skillEntries) {
-      if (entry.isDirectory()) {
-        totalSkills++;
-        const skillDoc = path.join(skillsDir, entry.name, 'SKILL.md');
-        if (fs.existsSync(skillDoc)) {
-          validSkills++;
-        } else {
-          logWarn(`Skill directory '${entry.name}' is missing canonical SKILL.md documentation.`);
-        }
-      }
-    }
-    logPass(`Audited ${validSkills}/${totalSkills} valid canonical skills in .agents/skills/.`);
-  } else {
-    logWarn('No .agents/skills/ directory found.');
-  }
-
-  // 5. Check Audit Log Ledger and Tactical Instincts
-  const auditLogFile = path.join(agentsDir, 'audit_log.json');
-  if (fs.existsSync(auditLogFile)) {
-    try {
-      const logs = JSON.parse(fs.readFileSync(auditLogFile, 'utf-8'));
-      logPass(`Audit log ledger (${path.basename(auditLogFile)}) online with ${Array.isArray(logs) ? logs.length : 0} entries.`);
-    } catch {
-      logWarn(`${path.basename(auditLogFile)} is present but invalid JSON.`);
-    }
-  }
-
-  // 6. AgentShield Audit: Tactical Instincts (.agents/instincts.md)
-  const instinctsFile = path.join(agentsDir, 'instincts.md');
-  if (fs.existsSync(instinctsFile)) {
-    const instinctsContent = fs.readFileSync(instinctsFile, 'utf-8');
-    logPass(`Tactical instincts file active with ${instinctsContent.split('\n').filter(l => l.startsWith('### ')).length} learned heuristics.`);
-  } else {
-    logWarn('Missing .agents/instincts.md. Run `iss apply` or `iss init` to enable continuous learning.');
-  }
-
-  // 7. AgentShield Audit: MCP Servers Configuration & Sensitive Leaks
-  auditMcpConfig(path.join(root, '.mcp', 'mcp-servers.config.json'), logPass, logWarn, logFail);
-
-  // 8. AgentShield Audit: Git repository secret hygiene & local theme privacy
-  const envFile = path.join(root, '.env');
-  const gitignoreFile = path.join(root, '.gitignore');
-  const gitignoreContent = fs.existsSync(gitignoreFile) ? fs.readFileSync(gitignoreFile, 'utf-8') : '';
-  if (fs.existsSync(envFile)) {
-    if (!gitignoreContent.includes('.env')) {
-      logFail('AgentShield Alert: .env file exists on disk but is NOT ignored in .gitignore! Secrets at risk.');
-    } else {
-      logPass('.env file is properly ignored by .gitignore.');
-    }
-  }
-  const localThemeFile = path.join(agentsDir, 'theme.local.json');
-  if (fs.existsSync(localThemeFile)) {
-    if (!gitignoreContent.includes('theme.local.json')) {
-      logWarn('Privacy Notice: .agents/theme.local.json exists without being listed in .gitignore.');
-    } else {
-      logPass('.agents/theme.local.json is ignored by .gitignore.');
-    }
-  }
-
-  // 8b. Pre-launch Production Config Hygiene (client secrets & source maps)
-  auditProductionConfigHygiene(root, logPass, logWarn, logFail);
-
-  // 9. Host Runtime Security Baseline (SecurityVulnerability.io audit)
-  const [nodeMajor, nodeMinor, nodePatch] = process.version.replace(/^v/, '').split('.').map(n => parseInt(n, 10) || 0);
-  const isVulnerable = (nodeMajor === 18 && (nodeMinor < 20 || (nodeMinor === 20 && nodePatch < 4))) ||
-                       (nodeMajor === 20 && (nodeMinor < 15 || (nodeMinor === 15 && nodePatch < 1))) ||
-                       (nodeMajor === 22 && (nodeMinor < 4 || (nodeMinor === 4 && nodePatch < 1)));
-  if (isVulnerable) {
-    logWarn(`Host Node.js runtime ${process.version} is below recommended CVE baseline. Consider updating.`);
-  } else {
-    logPass(`Host Node.js runtime (${process.version}) satisfies security baseline.`);
-  }
-
-  // 10. Semgrep SAST Perimeter
-  const semgrepConfig = path.join(root, '.semgrep.yml');
-  if (fs.existsSync(semgrepConfig)) {
-    logPass('Semgrep AST security rules file (.semgrep.yml) is active.');
-  } else {
-    logWarn('No .semgrep.yml found. Run `iss engage` to generate tactical SAST rules.');
-  }
-
-  // 11. Agent Skill Security & SkillSpector
-  const spectorCheck = spawnSync('which', ['skillspector'], { encoding: 'utf-8' });
-  if (spectorCheck.status === 0) {
-    logPass('NVIDIA SkillSpector CLI detected for deep agent skill security auditing.');
-  } else {
-    logPass('Skill security protocol active (Native engine ready; SkillSpector optional for deep scanning).');
-  }
-
-  // 12. SDD Specification Drift Check (Deterministic, zero LLM tokens)
-  const specAudit = auditSpecDrift(root, options);
-  if (specAudit.specsFound === 0) {
-    logPass('SDD Spec Drift check ready (no docs/designs/*.md specs present yet).');
-  } else {
-    for (const msg of specAudit.passed) logPass(msg);
-    for (const msg of specAudit.warnings) logWarn(msg);
-    for (const msg of specAudit.failures) logFail(msg);
-  }
-
-  // 13. Project Context Memory (.agents/project-context.json)
-  const projectCtxFile = path.join(agentsDir, 'project-context.json');
-  if (fs.existsSync(projectCtxFile)) {
-    try {
-      const ctx = JSON.parse(fs.readFileSync(projectCtxFile, 'utf-8'));
-      logPass(`Project context verified: domain='${ctx.domain || 'General'}', arch='${ctx.architecturePattern || 'Adaptive'}', rigidity='${ctx.shieldRigidity || 'standard'}'.`);
-      if (ctx.interviewCompleted === false) {
-        logWarn('Project context uses automated defaults (interviewCompleted=false). Run `iss init --reconfigure` or complete the AI Discovery Gate.');
-      }
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      logFail(`.agents/project-context.json is corrupted or invalid JSON: ${msg}`);
-    }
-  }
-
-  // 14. Legal & Regulatory Preflight Audit (GDPR, COPPA, CAN-SPAM, DMCA, PII)
-  const legalAudit = auditProjectLegalCompliance(root);
-  if (!legalAudit.appSurfaceDetected) {
-    logPass('Legal compliance check ready (no public web/auth/upload surface detected).');
-  } else {
-    for (const msg of legalAudit.passed) logPass(msg);
-    for (const msg of legalAudit.warnings) logWarn(msg);
-    for (const msg of legalAudit.failures) logFail(msg);
-  }
-
-  // 15. Framework Lock & Session Auto-Update State
   const lockFile = path.join(agentsDir, 'framework-lock.json');
   if (fs.existsSync(lockFile)) {
     try {
       const lock = JSON.parse(fs.readFileSync(lockFile, 'utf-8'));
-      logPass(`Framework lock active: ${lock.framework || 'ISS-Enterprise'} v${lock.version || 'unknown'}.`);
-    } catch { /* fallback: invalid framework-lock.json */
-      logWarn('.agents/framework-lock.json exists but could not be parsed.');
+      emit({ id: 'FRAMEWORK_LOCK_OK', area: 'runtime_integrity', status: 'PASS', message: `Framework lock active: ${lock.framework || 'ISS-Enterprise'} v${lock.version || 'unknown'}.` });
+    } catch {
+      emit({ id: 'FRAMEWORK_LOCK_INVALID', area: 'runtime_integrity', status: 'WARNING', message: '.agents/framework-lock.json exists but could not be parsed.' });
     }
   } else {
-    logPass('Framework lock optional (no .agents/framework-lock.json on minimal fixture).');
+    emit({ id: 'FRAMEWORK_LOCK_ABSENT', area: 'runtime_integrity', status: 'NOT_VERIFIED', message: 'Framework lock absent (.agents/framework-lock.json not present).' });
   }
 
-  // 16. Mobile App Store & Play Store Compliance Governance
-  auditMobileStoreSection(root, agentsDir, options, { logPass, logWarn, logFail });
+  const auditLogFile = path.join(agentsDir, 'audit_log.json');
+  if (fs.existsSync(auditLogFile)) {
+    try {
+      const logs = JSON.parse(fs.readFileSync(auditLogFile, 'utf-8'));
+      emit({ id: 'AUDIT_LOG_OK', area: 'runtime_integrity', status: 'PASS', message: `Audit log ledger (${path.basename(auditLogFile)}) online with ${Array.isArray(logs) ? logs.length : 0} entries.` });
+    } catch {
+      emit({ id: 'AUDIT_LOG_INVALID', area: 'runtime_integrity', status: 'WARNING', message: `${path.basename(auditLogFile)} is present but invalid JSON.` });
+    }
+  }
 
-  return report;
+  const instinctsFile = path.join(agentsDir, 'instincts.md');
+  if (fs.existsSync(instinctsFile)) {
+    const count = fs.readFileSync(instinctsFile, 'utf-8').split('\n').filter(l => l.startsWith('### ')).length;
+    emit({ id: 'INSTINCTS_OK', area: 'runtime_integrity', status: 'PASS', message: `Tactical instincts file active with ${count} learned heuristics.` });
+  } else {
+    emit({ id: 'INSTINCTS_MISSING', area: 'runtime_integrity', status: 'WARNING', message: 'Missing .agents/instincts.md. Run `iss apply` or `iss init` to enable continuous learning.' });
+  }
+
+  const projectCtxFile = path.join(agentsDir, 'project-context.json');
+  if (fs.existsSync(projectCtxFile)) {
+    try {
+      const ctx = JSON.parse(fs.readFileSync(projectCtxFile, 'utf-8'));
+      emit({ id: 'PROJECT_CONTEXT_OK', area: 'runtime_integrity', status: 'PASS', message: `Project context verified: domain='${ctx.domain || 'General'}', arch='${ctx.architecturePattern || 'Adaptive'}', rigidity='${ctx.shieldRigidity || 'standard'}'.` });
+      if (ctx.interviewCompleted === false) {
+        emit({ id: 'INTERVIEW_INCOMPLETE', area: 'runtime_integrity', status: 'WARNING', message: 'Project context uses automated defaults (interviewCompleted=false). Run `iss init --reconfigure` or complete the AI Discovery Gate.' });
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      emit({ id: 'PROJECT_CONTEXT_INVALID', area: 'runtime_integrity', status: 'FAIL', message: `.agents/project-context.json is corrupted or invalid JSON: ${msg}` });
+    }
+  }
 }
 
 /**
- * Audits mobile store compliance guardrails when a mobile surface is detected.
  * @param {string} root
  * @param {string} agentsDir
  * @param {import('../types/index.d.ts').AuditOptions} options
- * @param {{ logPass: (m: string) => void, logWarn: (m: string) => void, logFail: (m: string) => void }} loggers
+ * @param {(item: import('../types/index.d.ts').AuditCheckItem) => void} emit
  */
-function auditMobileStoreSection(root, agentsDir, options, { logPass, logWarn, logFail }) {
+function auditHygieneAndCompliance(root, agentsDir, options, emit) {
+  const effectivePolicy = loadEffectivePolicy(root);
+  const packageJsonPath = path.join(root, 'package.json');
+  if (fs.existsSync(packageJsonPath)) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(packageJsonPath, 'utf-8'));
+      const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
+      if (!effectivePolicy.allowTailwind && (deps.tailwindcss || deps['@tailwindcss/vite'] || deps.nativewind)) {
+        emit({ id: 'STYLING_DRIFT', area: 'security_hygiene', status: 'FAIL', message: 'Styling Policy Violation: TailwindCSS found in package.json but forbidden by project governance contract.' });
+      } else {
+        emit({ id: 'STYLING_OK', area: 'security_hygiene', status: 'PASS', message: `package.json dependencies conform to styling governance (allowTailwind=${effectivePolicy.allowTailwind}).` });
+      }
+    } catch {
+      emit({ id: 'PKG_JSON_INVALID', area: 'security_hygiene', status: 'WARNING', message: 'package.json exists but could not be parsed.' });
+    }
+  }
+
+  const gitignorePath = path.join(root, '.gitignore');
+  const gitignore = fs.existsSync(gitignorePath) ? fs.readFileSync(gitignorePath, 'utf-8') : '';
+  if (fs.existsSync(path.join(root, '.env'))) {
+    emit({ id: 'GITIGNORE_DOTENV', area: 'security_hygiene', status: gitignore.includes('.env') ? 'PASS' : 'FAIL', message: gitignore.includes('.env') ? '.env file is properly ignored by .gitignore.' : 'AgentShield Alert: .env file exists on disk but is NOT ignored in .gitignore! Secrets at risk.' });
+  }
+  if (fs.existsSync(path.join(agentsDir, 'theme.local.json'))) {
+    emit({ id: 'GITIGNORE_THEME_LOCAL', area: 'security_hygiene', status: gitignore.includes('theme.local.json') ? 'PASS' : 'WARNING', message: gitignore.includes('theme.local.json') ? '.agents/theme.local.json is ignored by .gitignore.' : 'Privacy Notice: .agents/theme.local.json exists without being listed in .gitignore.' });
+  }
+
+  auditProductionConfigHygiene(root, emit);
+
+  const semgrepConfig = path.join(root, '.semgrep.yml');
+  if (!fs.existsSync(semgrepConfig)) {
+    emit({ id: 'SEMGREP_MISSING', area: 'security_hygiene', status: 'WARNING', message: 'No .semgrep.yml found. Run `iss apply` to generate SAST rules.' });
+  } else {
+    emit({ id: 'SEMGREP_READY', area: 'security_hygiene', status: 'PASS', message: 'Semgrep AST security rules file (.semgrep.yml) is active.' });
+    if (!findBinaryOnPath('semgrep')) {
+      emit({ id: 'SEMGREP_CLI_ABSENT', area: 'security_hygiene', status: 'NOT_VERIFIED', message: 'semgrep CLI is not installed locally (SAST rules not executed).' });
+    }
+  }
+
+  const legalAudit = auditProjectLegalCompliance(root);
+  if (!legalAudit.appSurfaceDetected) {
+    emit({ id: 'LEGAL_NOT_APPLICABLE', area: 'security_hygiene', status: 'NOT_VERIFIED', message: 'Legal compliance surface not detected (no public web/auth/upload surface).' });
+  } else {
+    for (const m of legalAudit.passed) emit({ id: 'LEGAL_PASS', area: 'security_hygiene', status: 'PASS', message: m });
+    for (const m of legalAudit.warnings) emit({ id: 'LEGAL_WARN', area: 'security_hygiene', status: 'WARNING', message: m });
+    for (const m of legalAudit.failures) emit({ id: 'LEGAL_FAIL', area: 'security_hygiene', status: 'FAIL', message: m });
+  }
+
   const storeReport = auditAppStoreCompliance(root);
   if (!storeReport.mobileSurfaceDetected) {
-    logPass('App Store compliance check skipped (no mobile app surface detected).');
-    return;
-  }
-  logPass(`Mobile surface detected (${storeReport.targets.map(t => t.relPath).join(', ') || 'configured'}).`);
-  const guardPath = path.join(agentsDir, 'hooks', 'app-store-compliance-guard.js');
-  if (fs.existsSync(guardPath)) {
-    logPass('App Store compliance guard hook present at .agents/hooks/app-store-compliance-guard.js.');
+    emit({ id: 'APPSTORE_NOT_APPLICABLE', area: 'security_hygiene', status: 'NOT_VERIFIED', message: 'App Store compliance skipped (no mobile app surface detected).' });
   } else {
-    logWarn('Mobile app detected, but .agents/hooks/app-store-compliance-guard.js is missing. Run `iss auto-update --force`.');
-  }
-  const bridge = storeReport.upstreamPlaybook;
-  if (bridge?.installed) {
-    logPass(`External App Store deep playbook detected (${bridge.rootDir}${bridge.license ? `, ${bridge.license}` : ''}).`);
-  } else {
-    logPass('App Store native MIT baseline guard active (optional external playbook not installed).');
-  }
-  for (const issue of storeReport.issues) {
-    const mustFail = issue.ruleId === 'APPSTORE_READINESS_FAILED' || (Boolean(options.strictAppStore) && issue.severity === 'CRITICAL');
-    if (mustFail) logFail(`[App Store] ${issue.message}`);
-    else logWarn(`[App Store] ${issue.message}`);
+    emit({ id: 'APPSTORE_SURFACE', area: 'security_hygiene', status: 'PASS', message: `Mobile surface detected (${storeReport.targets.map(t => t.relPath).join(', ') || 'configured'}).` });
+    const guardPath = path.join(agentsDir, 'hooks', 'app-store-compliance-guard.js');
+    emit({ id: 'APPSTORE_GUARD', area: 'security_hygiene', status: fs.existsSync(guardPath) ? 'PASS' : 'WARNING', message: fs.existsSync(guardPath) ? 'App Store compliance guard hook present at .agents/hooks/app-store-compliance-guard.js.' : 'Mobile app detected, but .agents/hooks/app-store-compliance-guard.js is missing.' });
+    for (const issue of storeReport.issues) {
+      const mustFail = issue.ruleId === 'APPSTORE_READINESS_FAILED' || (Boolean(options.strictAppStore) && issue.severity === 'CRITICAL');
+      emit({ id: issue.ruleId, area: 'security_hygiene', status: mustFail ? 'FAIL' : 'WARNING', message: `[App Store] ${issue.message}` });
+    }
   }
 }
 
 /**
- * Formats and prints an audit report to the console.
+ * @param {string} root
+ * @param {import('../types/index.d.ts').AuditOptions} options
+ * @param {(item: import('../types/index.d.ts').AuditCheckItem) => void} emit
+ */
+function auditSddAndFleet(root, options, emit) {
+  const specAudit = auditSpecDrift(root, { ...options, runTests: options.runSpecTests });
+  if (specAudit.specsFound === 0) {
+    emit({ id: 'SDD_NO_SPECS', area: 'sdd_compliance', status: 'NOT_VERIFIED', message: 'SDD Spec Drift check ready (no docs/designs/*.md specs present yet).' });
+  } else {
+    for (const m of specAudit.passed) emit({ id: 'SDD_PASS', area: 'sdd_compliance', status: 'PASS', message: m });
+    for (const m of specAudit.warnings) emit({ id: 'SDD_WARN', area: 'sdd_compliance', status: 'WARNING', message: m });
+    for (const m of specAudit.failures) emit({ id: 'SDD_FAIL', area: 'sdd_compliance', status: 'FAIL', message: m });
+    for (const m of specAudit.notVerified || []) emit({ id: 'SDD_UNVERIFIED', area: 'sdd_compliance', status: 'NOT_VERIFIED', message: m });
+  }
+
+  const fleet = detectAvailableFleet({ rootDir: root });
+  if (fleet.fallbackUsed) {
+    emit({ id: 'FLEET_UNCONFIGURED', area: 'model_availability', status: 'NOT_VERIFIED', message: 'No provider API keys configured; fleet uses recommended defaults (UNVERIFIED).' });
+  } else {
+    emit({ id: 'FLEET_CONFIGURED', area: 'model_availability', status: 'PASS', message: `Configured fleet providers: ${(fleet.configuredProviders || []).join(', ')} (Registry: ${fleet.registryVersion}).` });
+    emit({ id: 'FLEET_LIVE_UNPROBED', area: 'model_availability', status: 'NOT_VERIFIED', message: 'Live provider API reachability not probed during offline audit.' });
+  }
+}
+
+/**
+ * Formats and prints an audit report with Scorecard to the console.
  * @param {import('../types/index.d.ts').AuditReport} report
  */
 export function printAuditReport(report) {
-  console.log(`\n${c.bold}${c.gold}🩺 ISS-ENTERPRISE GOVERNANCE & DRIFT AUDITOR${c.reset}`);
-  console.log(`${c.dim}Target: ${report.targetDir}${c.reset}`);
+  console.log(`\n${c.bold}${c.gold}🩺 ISS-ENTERPRISE GOVERNANCE HEALTH SCORECARD${c.reset}`);
+  console.log(`${c.dim}Target: ${report.targetDir} | Mode: ${report.mode || 'standard'}${c.reset}`);
+  if (typeof report.score === 'number') {
+    const scoreColor = report.score >= 85 ? c.green : report.score >= 60 ? c.yellow : c.red;
+    console.log(`${c.bold}Overall Governance Score:${c.reset} ${scoreColor}${c.bold}${report.score}/100${c.reset}`);
+  }
   console.log('----------------------------------------------------');
-
-  for (const item of report.passed) {
-    console.log(`  \x1b[32m✔ [OK]\x1b[0m ${item}`);
+  for (const area of report.areas || []) {
+    const badge = area.status === 'PASS' ? `${c.green}PASS${c.reset}` : area.status === 'WARNING' ? `${c.yellow}WARNING${c.reset}` : area.status === 'FAIL' ? `${c.red}FAIL${c.reset}` : `${c.cyan}NOT_VERIFIED${c.reset}`;
+    console.log(`  ${area.label.padEnd(28)} ${badge}`);
   }
-
-  for (const item of report.warnings) {
-    console.log(`  \x1b[33m▲ [WARN]\x1b[0m ${item}`);
-  }
-
-  for (const item of report.failures) {
-    console.log(`  \x1b[31m✖ [FAIL]\x1b[0m ${item}`);
-  }
-
+  console.log('----------------------------------------------------');
+  for (const item of report.passed) console.log(`  \x1b[32m✔ [OK]\x1b[0m ${item}`);
+  for (const item of report.warnings) console.log(`  \x1b[33m▲ [WARN]\x1b[0m ${item}`);
+  for (const item of report.notVerified || []) console.log(`  \x1b[36m? [NOT_VERIFIED]\x1b[0m ${item}`);
+  for (const item of report.failures) console.log(`  \x1b[31m✖ [FAIL]\x1b[0m ${item}`);
   console.log('----------------------------------------------------');
   if (report.ok) {
-    console.log(`\x1b[32m${c.bold}RESULT: Governance intact. All core tactical perimeters nominal.${c.reset}\n`);
+    console.log(`\x1b[32m${c.bold}RESULT: Governance intact (${report.score ?? 100}/100).${c.reset}\n`);
   } else {
     console.log(`\x1b[31m${c.bold}RESULT: Governance drift or contract breaches detected (${report.failures.length} failures).${c.reset}\n`);
   }

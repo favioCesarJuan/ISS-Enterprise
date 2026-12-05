@@ -1,0 +1,39 @@
+{
+  "schemaVersion": "1.0",
+  "updatedAt": "2026-12-04",
+  "providers": {
+    "google": { "name": "Google Gemini", "envKey": "GEMINI_API_KEY", "altEnvKeys": ["GOOGLE_API_KEY"] },
+    "anthropic": { "name": "Anthropic Claude", "envKey": "ANTHROPIC_API_KEY", "altEnvKeys": [] },
+    "openai": { "name": "OpenAI", "envKey": "OPENAI_API_KEY", "altEnvKeys": [] },
+    "deepseek": { "name": "DeepSeek", "envKey": "DEEPSEEK_API_KEY", "altEnvKeys": [] },
+    "qwen": { "name": "Alibaba Qwen / Ollama", "envKey": "DASHSCOPE_API_KEY", "altEnvKeys": ["OLLAMA_HOST"] }
+  },
+  "defaultsByProvider": {
+    "google": ["gemini-2.5-pro", "gemini-2.5-flash"],
+    "anthropic": ["claude-sonnet-4-5", "claude-haiku-4-5"],
+    "openai": ["gpt-4.1", "gpt-4.1-mini"],
+    "deepseek": ["deepseek-r1", "deepseek-v3"],
+    "qwen": ["qwen2.5-coder-72b", "qwen2.5-coder-7b"]
+  },
+  "models": {
+    "gemini-2.5-pro": { "provider": "google", "context": 1000000, "tier": "HIGH_REASONING", "speed": "MEDIUM", "released": "2025" },
+    "gemini-2.5-flash": { "provider": "google", "context": 1000000, "tier": "FAST_ECONOMY", "speed": "ULTRA_FAST", "released": "2025" },
+    "gemini-2.5-flash-lite": { "provider": "google", "context": 1000000, "tier": "FAST_ECONOMY", "speed": "ULTRA_FAST", "released": "2025" },
+    "claude-opus-4-5": { "provider": "anthropic", "context": 200000, "tier": "HIGH_REASONING", "speed": "MEDIUM", "released": "2026" },
+    "claude-sonnet-4-5": { "provider": "anthropic", "context": 200000, "tier": "HIGH_REASONING", "speed": "FAST", "released": "2026" },
+    "claude-haiku-4-5": { "provider": "anthropic", "context": 200000, "tier": "FAST_ECONOMY", "speed": "ULTRA_FAST", "released": "2026" },
+    "claude-3-7-sonnet": { "provider": "anthropic", "context": 200000, "tier": "HIGH_REASONING", "speed": "FAST", "released": "2025" },
+    "claude-3-5-sonnet": { "provider": "anthropic", "context": 200000, "tier": "HIGH_REASONING", "speed": "FAST", "released": "2024" },
+    "claude-3-5-haiku": { "provider": "anthropic", "context": 200000, "tier": "FAST_ECONOMY", "speed": "ULTRA_FAST", "released": "2024" },
+    "deepseek-r1": { "provider": "deepseek", "context": 64000, "tier": "HIGH_REASONING", "speed": "THINKING", "released": "2025" },
+    "deepseek-v3": { "provider": "deepseek", "context": 64000, "tier": "HIGH_REASONING", "speed": "FAST", "released": "2025" },
+    "qwen2.5-coder-72b": { "provider": "qwen", "context": 32768, "tier": "HIGH_REASONING", "speed": "MEDIUM", "released": "2024" },
+    "qwen2.5-coder-32b": { "provider": "qwen", "context": 32768, "tier": "BALANCED", "speed": "FAST", "released": "2024" },
+    "qwen2.5-coder-7b": { "provider": "qwen", "context": 32768, "tier": "FAST_ECONOMY", "speed": "ULTRA_FAST", "released": "2024" },
+    "gpt-4.1": { "provider": "openai", "context": 1000000, "tier": "HIGH_REASONING", "speed": "FAST", "released": "2025" },
+    "gpt-4.1-mini": { "provider": "openai", "context": 1000000, "tier": "FAST_ECONOMY", "speed": "ULTRA_FAST", "released": "2025" },
+    "o3-mini": { "provider": "openai", "context": 200000, "tier": "HIGH_REASONING", "speed": "FAST", "released": "2025" },
+    "gpt-4o": { "provider": "openai", "context": 128000, "tier": "HIGH_REASONING", "speed": "FAST", "released": "2024" },
+    "gpt-4o-mini": { "provider": "openai", "context": 128000, "tier": "FAST_ECONOMY", "speed": "ULTRA_FAST", "released": "2024" }
+  }
+}

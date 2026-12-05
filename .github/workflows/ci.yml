@@ -31,6 +31,9 @@ jobs:
       - name: Run Doctor Governance Audit
         run: node ./bin/iss.js doctor
 
+      - name: Validate Doctor JSON Output
+        run: node -e "const { execFileSync } = require('node:child_process'); const out = JSON.parse(execFileSync('node', ['./bin/iss.js', 'doctor', '--fast', '--json'], { encoding: 'utf8' })); if (typeof out.score !== 'number' || !Array.isArray(out.areas) || out.areas.length !== 8) process.exit(1);"
+
       - name: Run Quickstart Demo (Standard & Naval)
         run: |
           node examples/quickstart-demo.js
@@ -82,3 +85,20 @@ jobs:
         uses: returntocorp/semgrep-action@v1
         with:
           config: .semgrep.yml
+
+  cross-platform:
+    name: Cross-Platform (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run Automated Test Suite
+        run: node ./test/suite.js
+      - name: Run Doctor Governance Audit (Fast)
+        run: node ./bin/iss.js doctor --fast --json

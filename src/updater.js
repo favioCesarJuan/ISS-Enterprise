@@ -25,6 +25,8 @@ import { evaluateSecurity } from '../.agents/hooks/pre-tool-shell-guard.js';
 import { validateSkillSafety } from './skill-engine.js';
 import { hasMobileAppSurface, MOBILE_ONLY_HOOKS, MOBILE_ONLY_RULES, MOBILE_ONLY_SKILLS, UI_ONLY_HOOKS, mergeHooksJson } from '../.agents/hooks/session-auto-update.js';
 import { hasUiSurface } from '../.agents/hooks/pre-commit-style-guard.js';
+import { findBinaryOnPath, checkNodeCveBaseline } from '../.agents/hooks/policy-loader.js';
+import { readGovernanceManifest, checkStngContractCompatibility, computeSha256, migrateLegacyStateToManifest } from './manifest.js';
 
 const UPSTREAM_REPO = 'https://github.com/favioCesarJuan/ISS-Enterprise.git';
 
@@ -104,7 +106,7 @@ export async function runQuadrupleSecurityGate(quarantinedDir) {
   let gate2Passed = true;
   let gate2Details = 'Semgrep AST rules evaluated.';
   const semgrepRule = path.join(quarantinedDir, '.semgrep.yml');
-  const hasSemgrep = spawnSync('which', ['semgrep'], { encoding: 'utf-8' }).status === 0;
+  const hasSemgrep = Boolean(findBinaryOnPath('semgrep'));
 
   if (hasSemgrep && fs.existsSync(semgrepRule)) {
     const semRun = spawnSync('semgrep', ['scan', '--config', semgrepRule, '--error', '--disable-version-check', '--metrics=off', quarantinedDir], {
@@ -144,14 +146,9 @@ export async function runQuadrupleSecurityGate(quarantinedDir) {
   gateResults.push({ gate: 'SkillSpector & Skill Safety Protocol', passed: gate3Passed, details: gate3Details });
 
   // Gate 4: Node.js Runtime CVE Baseline
-  const [nodeMajor, nodeMinor, nodePatch] = process.version.replace(/^v/, '').split('.').map(n => parseInt(n, 10) || 0);
-  const isVulnerable = (nodeMajor === 18 && (nodeMinor < 20 || (nodeMinor === 20 && nodePatch < 4))) ||
-                       (nodeMajor === 20 && (nodeMinor < 15 || (nodeMinor === 15 && nodePatch < 1))) ||
-                       (nodeMajor === 22 && (nodeMinor < 4 || (nodeMinor === 4 && nodePatch < 1)));
-  const gate4Passed = !isVulnerable;
-  const gate4Details = gate4Passed
-    ? `Host Node.js runtime (${process.version}) satisfies security baseline.`
-    : `Host Node.js runtime (${process.version}) is below recommended CVE baseline.`;
+  const cve = checkNodeCveBaseline(process.version);
+  const gate4Passed = cve.ok;
+  const gate4Details = cve.details;
   gateResults.push({ gate: 'Node.js Runtime CVE Baseline', passed: gate4Passed, details: gate4Details });
 
   const allPassed = gateResults.every(g => g.passed);
@@ -231,6 +228,19 @@ export async function runFrameworkUpdate(targetDir = process.cwd(), options = {}
       return { aborted: true, reason: 'SECURITY_GATE_FAILED' };
     }
 
+    // Step 2b: Check ISS-STNG contract compatibility
+    const localManifest = readGovernanceManifest(root);
+    let upstreamHooks = null;
+    try {
+      const uhPath = path.join(quarantineDir, '.agents', 'hooks.json');
+      if (fs.existsSync(uhPath)) upstreamHooks = JSON.parse(fs.readFileSync(uhPath, 'utf-8'));
+    } catch { /* fallback: unreadable upstream hooks.json */ }
+    const compat = checkStngContractCompatibility(root, localManifest, upstreamHooks);
+    if (!compat.compatible) {
+      console.error(`\n🚨 [CONTRACT INCOMPATIBLE]: ${compat.reason}\n`);
+      return { aborted: true, reason: 'CONTRACT_INCOMPATIBLE', error: compat.reason };
+    }
+
     console.log(`\n\x1b[32m\x1b[1m✅ [STATUS: GREEN]: La actualización superó con honor todos los filtros de seguridad.\x1b[0m`);
 
     // Gate 2 Consent
@@ -297,6 +307,23 @@ export async function runFrameworkUpdate(targetDir = process.cwd(), options = {}
       securityAudit: 'PASSED_QUADRUPLE_GATE'
     };
     fs.writeFileSync(path.join(localAgents, 'framework-lock.json'), JSON.stringify(lockData, null, 2), 'utf-8');
+
+    // Update or migrate governance.manifest.json preserving user project/stack/governance choices
+    const manifestToUpdate = readGovernanceManifest(root) || migrateLegacyStateToManifest(root);
+    if (manifestToUpdate) {
+      /** @type {Record<string, string>} */
+      const newHookChecksums = {};
+      const hooksDir = path.join(localAgents, 'hooks');
+      if (fs.existsSync(hooksDir)) {
+        for (const f of fs.readdirSync(hooksDir)) {
+          if (f.endsWith('.js')) newHookChecksums[f] = computeSha256(fs.readFileSync(path.join(hooksDir, f)));
+        }
+      }
+      manifestToUpdate.contract.issVersion = upstreamVersion;
+      manifestToUpdate.contract.stngRuntime.deployedVersion = upstreamVersion;
+      manifestToUpdate.contract.stngRuntime.hookChecksums = newHookChecksums;
+      fs.writeFileSync(path.join(localAgents, 'governance.manifest.json'), JSON.stringify(manifestToUpdate, null, 2) + '\n', 'utf-8');
+    }
 
     // Step 5: Post-update verification
     console.log(`Verifying post-update hook integrity...`);

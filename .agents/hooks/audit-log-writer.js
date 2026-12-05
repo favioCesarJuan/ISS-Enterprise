@@ -17,6 +17,7 @@ import {
   computeMissionDateCode,
   getHookLabel
 } from './theme-loader.js';
+import { isDirectExecution } from './policy-loader.js';
 
 export { formatMissionClock, computeMissionDateCode };
 
@@ -153,7 +154,7 @@ ${fullEntry.details ? `\n> ${fullEntry.details.replace(/\n/g, '\n> ')}\n` : ''}
 
 export const appendLogEntry = appendAuditLog;
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) {
+if (isDirectExecution(import.meta.url)) {
   if (process.argv.includes('--test')) {
     console.log(`${getHookLabel('sim')} ${getHookLabel('audit')}: Running audit log writer self-test...`);
     const tmpDir = fs.mkdtempSync(path.join(process.cwd(), '.tmp-audit-'));
