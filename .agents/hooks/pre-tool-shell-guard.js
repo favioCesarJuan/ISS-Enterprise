@@ -62,8 +62,11 @@ function normalizeTargetPath(target = '') {
   const raw = String(target).replace(/\\/g, '/');
   if (!raw) return '';
   const lexical = path.posix.normalize(raw);
-  if (path.isAbsolute(raw) || lexical.startsWith('..')) {
-    return path.resolve(raw).replace(/\\/g, '/');
+  if (path.posix.isAbsolute(lexical)) {
+    return lexical;
+  }
+  if (lexical.startsWith('..')) {
+    return path.resolve(raw).replace(/\\/g, '/').replace(/^[A-Za-z]:/, '');
   }
   return lexical;
 }
