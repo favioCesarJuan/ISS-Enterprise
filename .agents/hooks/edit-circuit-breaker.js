@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { getHookLabel } from './theme-loader.js';
-import { isDirectExecution } from './policy-loader.js';
+import { isDirectExecution, normalizeHookPayload, formatHookOutput } from './policy-loader.js';
 
 const WINDOW_MS = 10 * 60 * 1000; // 10 minutes window
 const MAX_CHURN_THRESHOLD = 5;    // Maximum edits allowed per file within window
@@ -26,7 +26,7 @@ export function getStateFilePath(rootDir = process.cwd()) {
 
 /**
  * @typedef {{ targets: Record<string, number[]> }} CircuitState
- * @typedef {{ tool?: string, args?: { TargetFile?: string, target_file?: string, file?: string, path?: string } }} CircuitPayload
+ * @typedef {Record<string, any>} CircuitPayload
  * @typedef {{ rootDir?: string, maxThreshold?: number, windowMs?: number }} CircuitOptions
  */
 
@@ -37,7 +37,7 @@ export function loadState(rootDir = process.cwd()) {
     if (fs.existsSync(filePath)) {
       return JSON.parse(fs.readFileSync(filePath, 'utf-8'));
     }
-  } catch {}
+  } catch { /* fallback: corrupted circuit state treated as empty */ }
   return { targets: {} };
 }
 
@@ -56,7 +56,7 @@ export function resetCircuit(rootDir = process.cwd()) {
   if (fs.existsSync(filePath)) {
     try {
       fs.unlinkSync(filePath);
-    } catch {}
+    } catch { /* fallback: circuit file already removed */ }
   }
 }
 
@@ -67,27 +67,16 @@ export function resetCircuit(rootDir = process.cwd()) {
  * @returns {{ allowed: boolean, reason?: string, count: number }}
  */
 export function evaluateCircuit(payload = {}, options = {}) {
-  const { tool = '', args = {} } = payload;
-  const rootDir = options.rootDir || process.cwd();
+  const norm = normalizeHookPayload(payload);
+  const rootDir = options.rootDir || norm.cwd || process.cwd();
   const maxThreshold = options.maxThreshold || MAX_CHURN_THRESHOLD;
   const windowMs = options.windowMs || WINDOW_MS;
 
-  const isEditTool =
-    tool === 'write_to_file' ||
-    tool === 'replace_file_content' ||
-    tool === 'multi_replace_file_content' ||
-    tool === 'edit_file';
-
-  if (!isEditTool) {
+  if (norm.kind !== 'write' || !norm.targetPath) {
     return { allowed: true, count: 0 };
   }
 
-  const targetFile = args.TargetFile || args.target_file || args.file || args.path;
-  if (!targetFile) {
-    return { allowed: true, count: 0 };
-  }
-
-  const normalized = path.resolve(rootDir, targetFile);
+  const normalized = path.resolve(rootDir, norm.targetPath);
   const now = Date.now();
   const state = loadState(rootDir);
 
@@ -149,6 +138,22 @@ if (isDirectExecution(import.meta.url)) {
       console.log(`${guardLabel()}: Circuit Breaker self-test PASSED.`);
     } finally {
       fs.rmSync(testDir, { recursive: true, force: true });
+    }
+  } else if (!process.stdin.isTTY) {
+    try {
+      const raw = fs.readFileSync(0, 'utf-8').trim();
+      const payload = raw.startsWith('{') ? JSON.parse(raw) : {};
+      const verdict = evaluateCircuit(payload);
+      const out = formatHookOutput(verdict);
+      if (out.stderr) console.error(out.stderr);
+      console.log(out.json);
+      process.exit(out.exitCode);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const out = formatHookOutput({ allowed: false, reason: `${guardLabel()}: Invalid hook payload JSON: ${message}` });
+      console.error(out.stderr);
+      console.log(out.json);
+      process.exit(out.exitCode);
     }
   }
 }

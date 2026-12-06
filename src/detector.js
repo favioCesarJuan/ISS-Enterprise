@@ -79,11 +79,56 @@ function recordTechSignal(map, id, status, source, scope) {
 }
 
 /**
+ * @param {string} targetDir
+ * @param {string[]} entries
+ * @param {string} scopeLabel
+ * @param {Map<string, import('../types/index.d.ts').TechInventoryEntry>} techMap
+ */
+function scanPythonSignals(targetDir, entries, scopeLabel, techMap) {
+  let pyManifest = '';
+  for (const pf of ['requirements.txt', 'pyproject.toml']) {
+    if (!fs.existsSync(path.join(targetDir, pf))) continue;
+    recordTechSignal(techMap, 'python', 'active', pf, scopeLabel);
+    try { pyManifest += '\n' + fs.readFileSync(path.join(targetDir, pf), 'utf-8'); } catch { /* fallback: unreadable python manifest */ }
+  }
+  if (!pyManifest && entries.some(e => e.endsWith('.py'))) recordTechSignal(techMap, 'python', 'inferred', '*.py', scopeLabel);
+  if (/fastapi/i.test(pyManifest)) recordTechSignal(techMap, 'fastapi', 'detected', 'python-manifest', scopeLabel);
+  if (/django/i.test(pyManifest)) recordTechSignal(techMap, 'django', 'detected', 'python-manifest', scopeLabel);
+  if (/flask/i.test(pyManifest)) recordTechSignal(techMap, 'flask', 'detected', 'python-manifest', scopeLabel);
+  if (entries.some(e => /rag|scraper|ingest|pipeline/i.test(e)) || /chromadb|langchain|llama-index|qdrant/i.test(pyManifest)) {
+    recordTechSignal(techMap, 'rag', 'inferred', 'pipeline-heuristics', scopeLabel);
+  }
+}
+
+/**
+ * @param {string} targetDir
+ * @param {string} scopeLabel
+ * @param {Map<string, import('../types/index.d.ts').TechInventoryEntry>} techMap
+ */
+function scanLanguageAndMobileSignals(targetDir, scopeLabel, techMap) {
+  if (fs.existsSync(path.join(targetDir, 'go.mod'))) recordTechSignal(techMap, 'go', 'active', 'go.mod', scopeLabel);
+  if (fs.existsSync(path.join(targetDir, 'Cargo.toml'))) recordTechSignal(techMap, 'rust', 'active', 'Cargo.toml', scopeLabel);
+  const hasTauri = fs.existsSync(path.join(targetDir, 'src-tauri', 'tauri.conf.json'));
+  if (hasTauri) recordTechSignal(techMap, 'tauri', 'active', 'tauri.conf.json', scopeLabel);
+
+  const mobSig = inspectMobileSignals(targetDir);
+  if (mobSig.expo) recordTechSignal(techMap, 'expo', 'active', 'expo-signals', scopeLabel);
+  if (mobSig.flutter) recordTechSignal(techMap, 'flutter', 'active', 'pubspec.yaml', scopeLabel);
+  if (mobSig.capacitor) recordTechSignal(techMap, 'capacitor', 'active', 'capacitor.config', scopeLabel);
+  if (mobSig.reactNative) recordTechSignal(techMap, 'react-native', 'detected', 'package.json', scopeLabel);
+
+  const mf = readJsonSafe(path.join(targetDir, 'manifest.json'));
+  const isChromeExtension = Boolean(mf && (mf.manifest_version === 2 || mf.manifest_version === 3));
+  if (isChromeExtension) recordTechSignal(techMap, 'chrome-extension', 'active', 'manifest.json', scopeLabel);
+
+  return { mobSig, hasTauri, isChromeExtension };
+}
+
+/**
  * Scans a single directory (root or workspace unit) and records tech signals.
  * @param {string} targetDir
  * @param {string} scopeLabel
  * @param {Map<string, import('../types/index.d.ts').TechInventoryEntry>} techMap
- * @returns {{ pkg: Record<string, any> | null, entries: string[], mobSig: ReturnType<typeof inspectMobileSignals>, hasTauri: boolean, isChromeExtension: boolean, stylingStrategy: string }}
  */
 function scanDirectorySignals(targetDir, scopeLabel, techMap) {
   /** @type {string[]} */
@@ -99,70 +144,20 @@ function scanDirectorySignals(targetDir, scopeLabel, techMap) {
   if (pkg) recordTechSignal(techMap, 'nodejs', 'active', 'package.json', scopeLabel);
   if (hasFile('turbo.json')) recordTechSignal(techMap, 'turbo', 'active', 'turbo.json', scopeLabel);
   if (hasFile('pnpm-workspace.yaml')) recordTechSignal(techMap, 'pnpm-workspace', 'active', 'pnpm-workspace.yaml', scopeLabel);
-
-  if ('next' in allDeps) {
-    const active = hasPattern(/^next\.config\./) || /\bnext\b/.test(scriptsStr);
-    recordTechSignal(techMap, 'next', active ? 'active' : 'detected', active ? 'next.config/scripts' : 'package.json', scopeLabel);
-  }
-  if ('@nestjs/core' in allDeps) {
-    const active = hasFile('nest-cli.json') || /\bnest\b/.test(scriptsStr);
-    recordTechSignal(techMap, 'nestjs', active ? 'active' : 'detected', active ? 'nest-cli.json/scripts' : 'package.json', scopeLabel);
-  }
-  if ('astro' in allDeps || hasPattern(/^astro\.config\./)) {
-    const active = hasPattern(/^astro\.config\./) || /\bastro\b/.test(scriptsStr);
-    recordTechSignal(techMap, 'astro', active ? 'active' : 'detected', active ? 'astro.config' : 'package.json', scopeLabel);
-  }
-  if ('vite' in allDeps || hasPattern(/^vite\.config\./)) {
-    const active = hasPattern(/^vite\.config\./) || /\bvite\b/.test(scriptsStr);
-    recordTechSignal(techMap, 'vite', active ? 'active' : 'detected', active ? 'vite.config' : 'package.json', scopeLabel);
-  }
-  if ('tailwindcss' in allDeps || '@tailwindcss/vite' in allDeps || hasPattern(/^tailwind\.config\./)) {
-    const active = hasPattern(/^tailwind\.config\./) || '@tailwindcss/vite' in allDeps;
-    recordTechSignal(techMap, 'tailwind', active ? 'active' : 'detected', active ? 'tailwind.config' : 'package.json', scopeLabel);
-  }
-  if ('@biomejs/biome' in allDeps || hasFile('biome.json')) {
-    recordTechSignal(techMap, 'biome', hasFile('biome.json') ? 'active' : 'detected', hasFile('biome.json') ? 'biome.json' : 'package.json', scopeLabel);
-  }
+  if ('next' in allDeps) recordTechSignal(techMap, 'next', hasPattern(/^next\.config\./) || /\bnext\b/.test(scriptsStr) ? 'active' : 'detected', 'package.json', scopeLabel);
+  if ('@nestjs/core' in allDeps) recordTechSignal(techMap, 'nestjs', hasFile('nest-cli.json') || /\bnest\b/.test(scriptsStr) ? 'active' : 'detected', 'package.json', scopeLabel);
+  if ('astro' in allDeps || hasPattern(/^astro\.config\./)) recordTechSignal(techMap, 'astro', hasPattern(/^astro\.config\./) || /\bastro\b/.test(scriptsStr) ? 'active' : 'detected', 'astro', scopeLabel);
+  if ('vite' in allDeps || hasPattern(/^vite\.config\./)) recordTechSignal(techMap, 'vite', hasPattern(/^vite\.config\./) || /\bvite\b/.test(scriptsStr) ? 'active' : 'detected', 'vite', scopeLabel);
+  if ('tailwindcss' in allDeps || '@tailwindcss/vite' in allDeps || hasPattern(/^tailwind\.config\./)) recordTechSignal(techMap, 'tailwind', hasPattern(/^tailwind\.config\./) || '@tailwindcss/vite' in allDeps ? 'active' : 'detected', 'tailwind', scopeLabel);
+  if ('@biomejs/biome' in allDeps || hasFile('biome.json')) recordTechSignal(techMap, 'biome', hasFile('biome.json') ? 'active' : 'detected', 'biome', scopeLabel);
   if ('drizzle-orm' in allDeps) recordTechSignal(techMap, 'drizzle', hasPattern(/^drizzle\.config\./) ? 'active' : 'detected', 'package.json', scopeLabel);
-  if ('playwright' in allDeps || '@playwright/test' in allDeps || hasPattern(/^playwright\.config\./)) {
-    recordTechSignal(techMap, 'playwright', hasPattern(/^playwright\.config\./) ? 'active' : 'detected', 'playwright', scopeLabel);
-  }
+  if ('playwright' in allDeps || '@playwright/test' in allDeps || hasPattern(/^playwright\.config\./)) recordTechSignal(techMap, 'playwright', hasPattern(/^playwright\.config\./) ? 'active' : 'detected', 'playwright', scopeLabel);
   if (hasFile('.maestro')) recordTechSignal(techMap, 'maestro', 'active', '.maestro', scopeLabel);
   if (hasFile('Dockerfile') || hasFile('docker-compose.yml')) recordTechSignal(techMap, 'docker', 'active', 'Dockerfile', scopeLabel);
 
-  // Python signals
-  let pyManifest = '';
-  for (const pf of ['requirements.txt', 'pyproject.toml']) {
-    if (hasFile(pf)) {
-      recordTechSignal(techMap, 'python', 'active', pf, scopeLabel);
-      try { pyManifest += '\n' + fs.readFileSync(path.join(targetDir, pf), 'utf-8'); } catch { /* fallback: unreadable python manifest */ }
-    }
-  }
-  if (!pyManifest && entries.some(e => e.endsWith('.py'))) recordTechSignal(techMap, 'python', 'inferred', '*.py', scopeLabel);
-  if (/fastapi/i.test(pyManifest)) recordTechSignal(techMap, 'fastapi', 'detected', 'python-manifest', scopeLabel);
-  if (/django/i.test(pyManifest)) recordTechSignal(techMap, 'django', 'detected', 'python-manifest', scopeLabel);
-  if (/flask/i.test(pyManifest)) recordTechSignal(techMap, 'flask', 'detected', 'python-manifest', scopeLabel);
-  if (entries.some(e => /rag|scraper|ingest|pipeline/i.test(e)) || /chromadb|langchain|llama-index|qdrant/i.test(pyManifest)) {
-    recordTechSignal(techMap, 'rag', 'inferred', 'pipeline-heuristics', scopeLabel);
-  }
+  scanPythonSignals(targetDir, entries, scopeLabel, techMap);
+  const { mobSig, hasTauri, isChromeExtension } = scanLanguageAndMobileSignals(targetDir, scopeLabel, techMap);
 
-  // Go / Rust / Mobile / Extension / Tauri
-  if (hasFile('go.mod')) recordTechSignal(techMap, 'go', 'active', 'go.mod', scopeLabel);
-  if (hasFile('Cargo.toml')) recordTechSignal(techMap, 'rust', 'active', 'Cargo.toml', scopeLabel);
-  const hasTauri = fs.existsSync(path.join(targetDir, 'src-tauri', 'tauri.conf.json'));
-  if (hasTauri) recordTechSignal(techMap, 'tauri', 'active', 'tauri.conf.json', scopeLabel);
-
-  const mobSig = inspectMobileSignals(targetDir);
-  if (mobSig.expo) recordTechSignal(techMap, 'expo', 'active', 'expo-signals', scopeLabel);
-  if (mobSig.flutter) recordTechSignal(techMap, 'flutter', 'active', 'pubspec.yaml', scopeLabel);
-  if (mobSig.capacitor) recordTechSignal(techMap, 'capacitor', 'active', 'capacitor.config', scopeLabel);
-  if (mobSig.reactNative) recordTechSignal(techMap, 'react-native', 'detected', 'package.json', scopeLabel);
-
-  const mf = readJsonSafe(path.join(targetDir, 'manifest.json'));
-  const isChromeExtension = Boolean(mf && (mf.manifest_version === 2 || mf.manifest_version === 3));
-  if (isChromeExtension) recordTechSignal(techMap, 'chrome-extension', 'active', 'manifest.json', scopeLabel);
-
-  // Per-directory styling evaluation
   const rulesContent = hasFile('rules.md') ? fs.readFileSync(path.join(targetDir, 'rules.md'), 'utf-8') : '';
   const forbidsTailwind = /(?:no\s+tailwind|prohibit.*tailwind|forbid.*tailwind|STRICT_NO_TAILWIND|pure CSS3)/i.test(rulesContent);
   const hasTw = 'tailwindcss' in allDeps || '@tailwindcss/vite' in allDeps || hasPattern(/^tailwind\.config\./);
@@ -194,25 +189,49 @@ function discoverWorkspaceDirs(rootDir) {
 }
 
 /**
+ * @param {string} dir
+ * @param {string[]} entries
+ * @param {{ isChromeExtension: boolean }} rootScan
+ * @param {import('../types/index.d.ts').TechStackFlags} techStack
+ * @param {(id: string) => boolean} has
+ * @returns {{ archetype: string, summary: string }}
+ */
+function resolveArchetypeFromStack(dir, entries, rootScan, techStack, has) {
+  if ((techStack.hasTurbo || techStack.hasPnpmWorkspace) && (fs.existsSync(path.join(dir, 'apps')) || fs.existsSync(path.join(dir, 'packages')))) {
+    return { archetype: ARCHETYPES.FULLSTACK_MONOREPO, summary: 'Complex Monorepo with workspaces and distributed packages.' };
+  }
+  if (techStack.hasExpo || techStack.hasFlutter || techStack.hasCapacitor || (has('react-native') && !techStack.hasNext)) {
+    const summary = techStack.hasFlutter ? 'Mobile Cross-Platform Application (Flutter / Dart).' : techStack.hasCapacitor ? 'Mobile Cross-Platform Application (Capacitor).' : 'Mobile Cross-Platform Application (Expo / React Native).';
+    return { archetype: ARCHETYPES.MOBILE_CROSS_PLATFORM, summary };
+  }
+  if (rootScan.isChromeExtension) return { archetype: ARCHETYPES.CHROME_EXTENSION, summary: 'Browser Web Extension (Manifest V3 / WebExtensions).' };
+  if (techStack.hasAstro) return { archetype: ARCHETYPES.CONTENT_SSG_PORTAL, summary: 'Content & SSG Portal powered by Astro.' };
+  if (techStack.hasPython && (has('rag') || techStack.hasDocker)) return { archetype: ARCHETYPES.DATA_PIPELINE_RAG, summary: 'Data Engineering, Web Scraper, or RAG Pipeline.' };
+  if ((techStack.hasGo || techStack.hasRust) && !techStack.hasNest && !techStack.hasNext && !techStack.hasExpo && !entries.some(e => /api|server|routes/i.test(e))) {
+    return { archetype: ARCHETYPES.SYSTEM_CLI_RUST_GO, summary: 'High-Performance System CLI or Native Tool (Rust / Go).' };
+  }
+  if (techStack.hasGo || techStack.hasRust || techStack.hasFastApi || techStack.hasDjango || techStack.hasFlask || (techStack.hasNest && !techStack.hasNext && !techStack.hasExpo)) {
+    return { archetype: ARCHETYPES.BACKEND_API_ONLY, summary: 'Backend Service or API without dedicated frontend.' };
+  }
+  if (techStack.hasPython && !techStack.hasPackageJson) return { archetype: ARCHETYPES.DATA_PIPELINE_RAG, summary: 'Python-centric Data or Scripting project.' };
+  return { archetype: ARCHETYPES.STANDALONE_SCRIPT_PROTOTYPE, summary: 'Modular application or prototype scripts.' };
+}
+
+/**
  * Scans a target directory and returns an exhaustive archetype profile with confidence inventory.
  * @param {string} [targetDir]
  * @returns {import('../types/index.d.ts').ProjectProfile} Archetype profile
  */
 export function detectProject(targetDir = process.cwd()) {
   const dir = path.resolve(targetDir);
-  if (!fs.existsSync(dir)) {
-    return { archetype: ARCHETYPES.GREENFIELD_EMPTY, exists: false, path: dir, summary: 'Directory does not exist yet (Greenfield).' };
-  }
+  if (!fs.existsSync(dir)) return { archetype: ARCHETYPES.GREENFIELD_EMPTY, exists: false, path: dir, summary: 'Directory does not exist yet (Greenfield).' };
 
   const entries = fs.readdirSync(dir);
-  if (entries.filter(e => !e.startsWith('.')).length === 0) {
-    return { archetype: ARCHETYPES.GREENFIELD_EMPTY, exists: true, path: dir, files: [], summary: 'Empty directory ready for Greenfield creation.' };
-  }
+  if (entries.filter(e => !e.startsWith('.')).length === 0) return { archetype: ARCHETYPES.GREENFIELD_EMPTY, exists: true, path: dir, files: [], summary: 'Empty directory ready for Greenfield creation.' };
 
   /** @type {Map<string, import('../types/index.d.ts').TechInventoryEntry>} */
   const techMap = new Map();
   const rootScan = scanDirectorySignals(dir, '.', techMap);
-
   /** @type {string[]} */
   const mobileTargets = [];
   /** @type {import('../types/index.d.ts').WorkspaceUnit[]} */
@@ -222,107 +241,37 @@ export function detectProject(targetDir = process.cwd()) {
     /** @type {Map<string, import('../types/index.d.ts').TechInventoryEntry>} */
     const wsTech = new Map();
     const wsScan = scanDirectorySignals(ws.fullPath, ws.relPath, wsTech);
-    for (const entry of wsTech.values()) {
-      recordTechSignal(techMap, entry.id, entry.status, entry.sources[0], ws.relPath);
-    }
+    for (const entry of wsTech.values()) recordTechSignal(techMap, entry.id, entry.status, entry.sources[0], ws.relPath);
     const isMobile = wsScan.mobSig.expo || wsScan.mobSig.flutter || wsScan.mobSig.capacitor || wsScan.mobSig.reactNative || wsScan.mobSig.native;
     if (isMobile) mobileTargets.push(ws.relPath);
     const techIds = Array.from(wsTech.keys());
-    const isUi = isMobile || techIds.some(t => ['next', 'astro', 'vite', 'tailwind'].includes(t));
-    workspaces.push({ relPath: ws.relPath, name: wsScan.pkg?.name || path.basename(ws.relPath), techIds, stylingStrategy: wsScan.stylingStrategy, isMobile, isUi });
+    workspaces.push({ relPath: ws.relPath, name: wsScan.pkg?.name || path.basename(ws.relPath), techIds, stylingStrategy: wsScan.stylingStrategy, isMobile, isUi: isMobile || techIds.some(t => ['next', 'astro', 'vite', 'tailwind'].includes(t)) });
   }
 
   const rootPkgDeps = { ...(rootScan.pkg?.dependencies || {}), ...(rootScan.pkg?.devDependencies || {}) };
-  const isRealRootMobile = 'expo' in rootPkgDeps || 'react-native' in rootPkgDeps || rootScan.mobSig.flutter || rootScan.mobSig.capacitor || rootScan.mobSig.native;
-  const anyRootMobile = rootScan.mobSig.expo || rootScan.mobSig.flutter || rootScan.mobSig.capacitor || rootScan.mobSig.reactNative || rootScan.mobSig.native;
-  if (anyRootMobile && (mobileTargets.length === 0 || isRealRootMobile)) mobileTargets.push('.');
+  const isRealRootMob = 'expo' in rootPkgDeps || 'react-native' in rootPkgDeps || rootScan.mobSig.flutter || rootScan.mobSig.capacitor || rootScan.mobSig.native;
+  if ((rootScan.mobSig.expo || rootScan.mobSig.flutter || rootScan.mobSig.capacitor || rootScan.mobSig.reactNative || rootScan.mobSig.native) && (mobileTargets.length === 0 || isRealRootMob)) mobileTargets.push('.');
 
-  // Merge user-confirmed / deprecated overrides from governance.manifest.json
-  const manifest = readGovernanceManifest(dir);
-  for (const prev of manifest?.stack?.inventory || []) {
-    if (prev && (prev.status === 'confirmed' || prev.status === 'deprecated')) {
-      recordTechSignal(techMap, prev.id, prev.status, 'governance.manifest.json', prev.scopes?.[0] || '.');
-    }
+  for (const prev of readGovernanceManifest(dir)?.stack?.inventory || []) {
+    if (prev && (prev.status === 'confirmed' || prev.status === 'deprecated')) recordTechSignal(techMap, prev.id, prev.status, 'governance.manifest.json', prev.scopes?.[0] || '.');
   }
 
   const techInventory = Array.from(techMap.values());
   const activeSet = new Set(techInventory.filter(t => t.status !== 'deprecated').map(t => t.id));
   const has = (/** @type {string} */ id) => activeSet.has(id);
-
-  /** @type {import('../types/index.d.ts').TechStackFlags} */
   const techStack = {
-    hasPackageJson: Boolean(rootScan.pkg),
-    hasTurbo: has('turbo'),
-    hasPnpmWorkspace: has('pnpm-workspace'),
-    hasNext: has('next'),
-    hasNest: has('nestjs'),
-    hasExpo: has('expo'),
-    hasAstro: has('astro'),
-    hasVite: has('vite'),
-    hasFlutter: has('flutter'),
-    hasCapacitor: has('capacitor'),
-    hasMobileApp: mobileTargets.length > 0,
-    hasTauri: has('tauri'),
-    hasPython: has('python'),
-    hasFastApi: has('fastapi'),
-    hasDjango: has('django'),
-    hasFlask: has('flask'),
-    hasGo: has('go'),
-    hasRust: has('rust'),
-    hasDocker: has('docker'),
-    hasPlaywright: has('playwright'),
-    hasMaestro: has('maestro'),
-    hasDrizzle: has('drizzle'),
-    hasBiome: has('biome')
+    hasPackageJson: Boolean(rootScan.pkg), hasTurbo: has('turbo'), hasPnpmWorkspace: has('pnpm-workspace'),
+    hasNext: has('next'), hasNest: has('nestjs'), hasExpo: has('expo'), hasAstro: has('astro'), hasVite: has('vite'),
+    hasFlutter: has('flutter'), hasCapacitor: has('capacitor'), hasMobileApp: mobileTargets.length > 0, hasTauri: has('tauri'),
+    hasPython: has('python'), hasFastApi: has('fastapi'), hasDjango: has('django'), hasFlask: has('flask'),
+    hasGo: has('go'), hasRust: has('rust'), hasDocker: has('docker'), hasPlaywright: has('playwright'),
+    hasMaestro: has('maestro'), hasDrizzle: has('drizzle'), hasBiome: has('biome')
   };
-
-  let archetype = ARCHETYPES.STANDALONE_SCRIPT_PROTOTYPE;
-  let summary = 'Modular application or prototype scripts.';
-  if ((techStack.hasTurbo || techStack.hasPnpmWorkspace) && (fs.existsSync(path.join(dir, 'apps')) || fs.existsSync(path.join(dir, 'packages')))) {
-    archetype = ARCHETYPES.FULLSTACK_MONOREPO;
-    summary = 'Complex Monorepo with workspaces and distributed packages.';
-  } else if (techStack.hasExpo || techStack.hasFlutter || techStack.hasCapacitor || (has('react-native') && !techStack.hasNext)) {
-    archetype = ARCHETYPES.MOBILE_CROSS_PLATFORM;
-    summary = techStack.hasFlutter ? 'Mobile Cross-Platform Application (Flutter / Dart).' : techStack.hasCapacitor ? 'Mobile Cross-Platform Application (Capacitor).' : 'Mobile Cross-Platform Application (Expo / React Native).';
-  } else if (rootScan.isChromeExtension) {
-    archetype = ARCHETYPES.CHROME_EXTENSION;
-    summary = 'Browser Web Extension (Manifest V3 / WebExtensions).';
-  } else if (techStack.hasAstro) {
-    archetype = ARCHETYPES.CONTENT_SSG_PORTAL;
-    summary = 'Content & SSG Portal powered by Astro.';
-  } else if (techStack.hasPython && (has('rag') || techStack.hasDocker)) {
-    archetype = ARCHETYPES.DATA_PIPELINE_RAG;
-    summary = 'Data Engineering, Web Scraper, or RAG Pipeline.';
-  } else if ((techStack.hasGo || techStack.hasRust) && !techStack.hasNest && !techStack.hasNext && !techStack.hasExpo && !entries.some(e => /api|server|routes/i.test(e))) {
-    archetype = ARCHETYPES.SYSTEM_CLI_RUST_GO;
-    summary = 'High-Performance System CLI or Native Tool (Rust / Go).';
-  } else if (techStack.hasGo || techStack.hasRust || techStack.hasFastApi || techStack.hasDjango || techStack.hasFlask || (techStack.hasNest && !techStack.hasNext && !techStack.hasExpo)) {
-    archetype = ARCHETYPES.BACKEND_API_ONLY;
-    summary = 'Backend Service or API without dedicated frontend.';
-  } else if (techStack.hasPython && !techStack.hasPackageJson) {
-    archetype = ARCHETYPES.DATA_PIPELINE_RAG;
-    summary = 'Python-centric Data or Scripting project.';
-  }
-
+  const { archetype, summary } = resolveArchetypeFromStack(dir, entries, rootScan, techStack, has);
   let stylingStrategy = rootScan.stylingStrategy;
-  if (stylingStrategy === 'HEADLESS_NO_UI' && workspaces.some(w => w.isUi)) {
-    const uiWs = workspaces.find(w => w.isUi && w.stylingStrategy !== 'HEADLESS_NO_UI');
-    if (uiWs) stylingStrategy = uiWs.stylingStrategy;
-  }
-
+  if (stylingStrategy === 'HEADLESS_NO_UI' && workspaces.some(w => w.isUi)) stylingStrategy = workspaces.find(w => w.isUi && w.stylingStrategy !== 'HEADLESS_NO_UI')?.stylingStrategy || stylingStrategy;
   const confidenceSummary = { active: 0, confirmed: 0, detected: 0, inferred: 0, deprecated: 0 };
   for (const item of techInventory) confidenceSummary[item.status]++;
 
-  return {
-    archetype,
-    path: dir,
-    summary,
-    techStack,
-    stylingStrategy,
-    detectedFrameworks: Object.keys(rootPkgDeps).slice(0, 15),
-    mobileTargets,
-    techInventory,
-    workspaces,
-    confidenceSummary
-  };
+  return { archetype, path: dir, summary, techStack, stylingStrategy, detectedFrameworks: Object.keys(rootPkgDeps).slice(0, 15), mobileTargets, techInventory, workspaces, confidenceSummary };
 }

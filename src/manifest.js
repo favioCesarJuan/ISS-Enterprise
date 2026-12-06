@@ -52,6 +52,30 @@ export function readGovernanceManifest(rootDir) {
 }
 
 /**
+ * Builds cold review manifest policy subsection.
+ * @param {Partial<import('../types/index.d.ts').FleetConfig>} fleetPlan
+ * @param {boolean} fallbackUsed
+ */
+function buildColdReviewSection(fleetPlan, fallbackUsed) {
+  const cold = fleetPlan.budgetingDirectives?.coldReviewPolicy;
+  return {
+    dominantProvider: fleetPlan.dominantProvider || 'anthropic',
+    fallbackUsed,
+    coldReview: {
+      enabled: true,
+      crossModelPreferred: true,
+      crossModelActive: Boolean(cold?.crossModelActive),
+      zeroContext: true,
+      readOnly: true,
+      authorProvider: cold?.authorProvider || fleetPlan.dominantProvider || 'anthropic',
+      reviewerProvider: cold?.reviewerProvider || fleetPlan.dominantProvider || 'anthropic',
+      criticModel: cold?.criticModel || fleetPlan.officerRoster?.['Meta-Critic Evaluator']?.model || 'unknown',
+      paraphraseModel: cold?.paraphraseModel || fleetPlan.officerRoster?.['Test Automation Runner']?.model || 'unknown'
+    }
+  };
+}
+
+/**
  * Builds a canonical GovernanceManifest v1.0 object.
  * @param {{
  *   ctx: import('../types/index.d.ts').ProjectContext,
@@ -61,7 +85,9 @@ export function readGovernanceManifest(rootDir) {
  *   hookChecksums?: Record<string, string>,
  *   managedFiles?: Record<string, import('../types/index.d.ts').ManagedFileEntry>,
  *   skillsRegistry?: Record<string, import('../types/index.d.ts').SkillProvenanceEntry>,
- *   fallbackUsed?: boolean
+ *   fallbackUsed?: boolean,
+ *   rulePacks?: string[],
+ *   disabledRules?: string[]
  * }} params
  * @returns {import('../types/index.d.ts').GovernanceManifest}
  */
@@ -70,14 +96,15 @@ export function buildGovernanceManifest(params) {
     ctx,
     profile = {},
     fleetPlan = {},
-    issVersion = '2.5.0',
+    issVersion = '2.6.0',
     hookChecksums = {},
     managedFiles = {},
     skillsRegistry = {},
-    fallbackUsed = false
+    fallbackUsed = false,
+    rulePacks = ['core', 'security', 'kiss', 'legal', 'appstore', 'ui-slop'],
+    disabledRules = []
   } = params;
 
-  const cold = fleetPlan.budgetingDirectives?.coldReviewPolicy;
   const hasUiSurface = Boolean(!ctx.isHeadless || ctx.hasMobileApp);
 
   return {
@@ -122,6 +149,8 @@ export function buildGovernanceManifest(params) {
       theme: ctx.theme,
       rigidity: ctx.rigidity,
       autoUpdate: true,
+      rulePacks,
+      disabledRules,
       security: {
         shellGuard: ctx.rigidity,
         skillScanning: 'enabled',
@@ -129,21 +158,7 @@ export function buildGovernanceManifest(params) {
         semgrep: 'configured'
       }
     },
-    agents: {
-      dominantProvider: fleetPlan.dominantProvider || 'anthropic',
-      fallbackUsed,
-      coldReview: {
-        enabled: true,
-        crossModelPreferred: true,
-        crossModelActive: Boolean(cold?.crossModelActive),
-        zeroContext: true,
-        readOnly: true,
-        authorProvider: cold?.authorProvider || fleetPlan.dominantProvider || 'anthropic',
-        reviewerProvider: cold?.reviewerProvider || fleetPlan.dominantProvider || 'anthropic',
-        criticModel: cold?.criticModel || fleetPlan.officerRoster?.['Meta-Critic Evaluator']?.model || 'unknown',
-        paraphraseModel: cold?.paraphraseModel || fleetPlan.officerRoster?.['Test Automation Runner']?.model || 'unknown'
-      }
-    },
+    agents: buildColdReviewSection(fleetPlan, fallbackUsed),
     managedFiles,
     skillsRegistry
   };

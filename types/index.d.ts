@@ -533,6 +533,8 @@ export interface GovernanceManifest {
     theme: ThemeMode;
     rigidity: RigidityLevel;
     autoUpdate: boolean;
+    rulePacks?: string[];
+    disabledRules?: string[];
     security: {
       shellGuard: RigidityLevel;
       skillScanning: string;
@@ -579,6 +581,25 @@ export interface ColdReviewPacket {
     zeroContext: boolean;
     requiredVerdictFormat: string;
   };
+}
+
+export interface ColdReviewGate {
+  gate: string;
+  passed: boolean;
+  details: string;
+}
+
+export interface ColdReviewOptions {
+  liveLlm?: boolean;
+}
+
+export interface ColdReviewResult {
+  slug: string;
+  specPath: string;
+  verdict: 'PASS' | 'ABORT';
+  gates: ColdReviewGate[];
+  llmVerdict?: string;
+  packet: ColdReviewPacket;
 }
 
 export interface LegalRule {
@@ -730,3 +751,9 @@ export function createSpecTemplate(
   slug?: string,
   options?: CreateSpecOptions
 ): CreateSpecResult;
+export function buildColdReviewPacket(rootDir?: string, slug?: string): ColdReviewPacket;
+export function runColdReview(
+  rootDir?: string,
+  slug?: string,
+  options?: ColdReviewOptions
+): Promise<ColdReviewResult>;

@@ -105,7 +105,7 @@ export function discoverWorkspaceTopology(rootDir = process.cwd()) {
         ...(data.peerDependencies || {})
       };
       pkgDeps.set(pkgName, Object.keys(allDeps));
-    } catch {}
+    } catch { /* fallback: unreadable workspace package.json skipped */ }
   }
 
   /** @type {Map<string, Set<string>>} */
@@ -126,6 +126,33 @@ export function discoverWorkspaceTopology(rootDir = process.cwd()) {
   return { dirToName, nameToDir, dependentsOf };
 }
 
+/** @param {string} normalized @param {NonNullable<ReturnType<typeof discoverWorkspaceTopology>>} topology */
+function findMatchingPackage(normalized, topology) {
+  for (const [relDir, pkgName] of topology.dirToName.entries()) {
+    if (normalized === relDir || normalized.startsWith(relDir + '/')) {
+      return { relDir, pkgName };
+    }
+  }
+  return null;
+}
+
+/** @param {string} startPkg @param {NonNullable<ReturnType<typeof discoverWorkspaceTopology>>} topology @param {Set<string>} affected */
+function collectTransitiveDependents(startPkg, topology, affected) {
+  const queue = [startPkg];
+  const visited = new Set([startPkg]);
+  while (queue.length > 0) {
+    const current = queue.shift();
+    if (!current) continue;
+    for (const depName of topology.dependentsOf.get(current) || []) {
+      if (visited.has(depName)) continue;
+      visited.add(depName);
+      const depDir = topology.nameToDir.get(depName);
+      if (depDir) affected.add(depDir);
+      queue.push(depName);
+    }
+  }
+}
+
 /**
  * Calculates downstream affected projects based on changed file paths.
  * @param {string[]} [changedFiles]
@@ -140,51 +167,20 @@ export function calculateAffectedNodes(changedFiles = [], rootDir = process.cwd(
   if (topology && topology.dirToName.size > 0) {
     for (const file of changedFiles) {
       const normalized = file.replace(/^\.\//, '').replace(/\\/g, '/');
-
-      let matchedRelDir = null;
-      let matchedPkgName = null;
-
-      for (const [relDir, pkgName] of topology.dirToName.entries()) {
-        if (normalized === relDir || normalized.startsWith(relDir + '/')) {
-          matchedRelDir = relDir;
-          matchedPkgName = pkgName;
-          break;
-        }
-      }
-
-      if (matchedRelDir && matchedPkgName) {
-        affected.add(matchedRelDir);
-
-        const queue = [matchedPkgName];
-        const visited = new Set([matchedPkgName]);
-
-        while (queue.length > 0) {
-          const current = queue.shift();
-          if (!current) continue;
-          const dependents = topology.dependentsOf.get(current) || [];
-          for (const depName of dependents) {
-            if (!visited.has(depName)) {
-              visited.add(depName);
-              const depDir = topology.nameToDir.get(depName);
-              if (depDir) affected.add(depDir);
-              queue.push(depName);
-            }
-          }
-        }
-      }
+      const matched = findMatchingPackage(normalized, topology);
+      if (!matched) continue;
+      affected.add(matched.relDir);
+      collectTransitiveDependents(matched.pkgName, topology, affected);
     }
   }
 
-  if (affected.size === 0) {
-    for (const file of changedFiles) {
-      const normalized = file.replace(/^\.\//, '').replace(/\\/g, '/');
-      for (const rule of TOPOLOGY_RULES) {
-        if (rule.sourceMatch.test(normalized)) {
-          for (const target of rule.affects) {
-            affected.add(target);
-          }
-        }
-      }
+  if (affected.size > 0) return Array.from(affected);
+
+  for (const file of changedFiles) {
+    const normalized = file.replace(/^\.\//, '').replace(/\\/g, '/');
+    for (const rule of TOPOLOGY_RULES) {
+      if (!rule.sourceMatch.test(normalized)) continue;
+      for (const target of rule.affects) affected.add(target);
     }
   }
 

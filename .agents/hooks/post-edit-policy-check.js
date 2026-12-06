@@ -15,7 +15,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { getHookLabel } from './theme-loader.js';
-import { isDirectExecution, loadEffectivePolicy } from './policy-loader.js';
+import { isDirectExecution, loadEffectivePolicy, isRuleActive } from './policy-loader.js';
 
 const policyLabel = () => getHookLabel('policy');
 const simLabel = () => getHookLabel('sim');
@@ -23,6 +23,7 @@ const simLabel = () => getHookLabel('sim');
 export const POLICY_RULES = [
   {
     id: 'NO_CONTINUOUS_POLLING',
+    pack: 'core',
     name: 'Prohibition of Continuous Polling',
     regex: /setInterval\s*\(\s*(async\s*)?\(\s*\)\s*=>.*(fetch|axios|api\b)/s,
     message: 'Continuous HTTP polling with setInterval is forbidden. Use WebSockets, SSE, or event-driven revalidation.',
@@ -30,13 +31,15 @@ export const POLICY_RULES = [
   },
   {
     id: 'NO_TAILWIND_IMPORT',
+    pack: 'core',
     name: 'Strict CSS3 & StyleSheet Governance',
-    regex: /(from\s+['"]tailwindcss['"]|from\s+['"]nativewind['"])/,
+    regex: /(?:^\s*(?:import|export)\s+[^\n]*?\bfrom\s+['"](?:tailwindcss|nativewind)['"]|\brequire\s*\(\s*['"](?:tailwindcss|nativewind)['"]\s*\)|@import\s+['"](?:tailwindcss|nativewind)['"])/m,
     message: 'TailwindCSS/NativeWind are forbidden by project policy. Use CSS Modules (*.module.css) or React Native StyleSheet.create.',
     severity: 'ERROR'
   },
   {
     id: 'NO_RAW_CONSOLE_LOG_PRODUCTION',
+    pack: 'core',
     name: 'Clean Code Hygiene',
     regex: /console\.log\s*\(/,
     message: 'Raw console.log left in domain code. Use structured logger or remove before completing.',
@@ -44,6 +47,7 @@ export const POLICY_RULES = [
   },
   {
     id: 'NO_CLIENT_SECRET_ENV',
+    pack: 'security',
     name: 'Client Bundle Secret Isolation',
     regex: /\b(?:VITE|NEXT_PUBLIC|PUBLIC)_[A-Z0-9_]*(?:SECRET|SERVICE_ROLE|PRIVATE_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|STRIPE_SECRET|RESEND_API_KEY|SMTP_PASS)[A-Z0-9_]*\b/i,
     message: 'Secret-class credential exposed in client-prefixed env var (VITE_/NEXT_PUBLIC_/PUBLIC_). Keep payment, AI, SMTP, and service_role keys server-side only.',
@@ -51,6 +55,7 @@ export const POLICY_RULES = [
   },
   {
     id: 'NO_PROD_SOURCEMAPS',
+    pack: 'security',
     name: 'Disable Production Client Source Maps',
     regex: /\b(?:productionBrowserSourceMaps|sourcemap)\s*:\s*true\b/,
     message: 'Production client source maps appear enabled in bundler config. Set sourcemap/productionBrowserSourceMaps to false before shipping.',
@@ -109,7 +114,8 @@ const CLIENT_CODE_EXTENSIONS = new Set([...CODE_EXTENSIONS, '.astro', '.vue', '.
 const BUNDLER_CONFIG_REGEX = /(?:^|\/)(?:vite|next)\.config\.[cm]?[jt]s$/i;
 const ENV_FILE_REGEX = /^\.env(?:\.|$)/i;
 
-const CLI_CONSOLE_EXEMPT_REGEX = /(?:^|\/)(?:bin|examples|scripts|\.agents\/hooks)\/|(?:^|\/)(?:cli|themes|auditor)\.js$/i;
+const CLI_CONSOLE_EXEMPT_REGEX = /(?:^|\/)(?:bin|examples|scripts|\.agents\/hooks)\/|(?:^|\/)(?:cli|cli-handlers|themes|auditor|updater|cold-reviewer|advisor)\.js$/i;
+const TEST_FILE_EXEMPT_REGEX = /(?:^|\/)(?:test|tests|__tests__)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/i;
 
 const CONTROL_KEYWORDS = new Set(['if', 'else', 'for', 'while', 'switch', 'catch', 'with', 'return', 'typeof', 'delete']);
 
@@ -198,7 +204,10 @@ function stripCommentsAndStrings(code = '') {
  *   allowTailwind?: boolean,
  *   rigidity?: string,
  *   strictConsoleLog?: boolean,
- *   enableKiss?: boolean
+ *   enableKiss?: boolean,
+ *   rootDir?: string,
+ *   rulePacks?: string[],
+ *   disabledRules?: string[]
  * }} PolicyCheckOptions
  */
 
@@ -260,7 +269,7 @@ function countTopLevelParams(paramText = '') {
  * Runs deterministic KISS simplicity & complexity heuristics on code content.
  * @param {string} filePath
  * @param {string} [content]
- * @param {KissOptions} [options]
+ * @param {KissOptions & { rigidity?: string, policy?: any }} [options]
  * @returns {PolicyIssue[]}
  */
 export function evaluateKissHeuristics(filePath, content = '', options = {}) {
@@ -269,6 +278,7 @@ export function evaluateKissHeuristics(filePath, content = '', options = {}) {
     return [];
   }
 
+  const policy = options.policy || loadEffectivePolicy(process.cwd(), { rigidity: options.rigidity });
   const maxFileLines = options.maxFileLines ?? KISS_DEFAULTS.maxFileLines;
   const maxControlNesting = options.maxControlNesting ?? KISS_DEFAULTS.maxControlNesting;
   const maxParams = options.maxParams ?? KISS_DEFAULTS.maxParams;
@@ -278,6 +288,7 @@ export function evaluateKissHeuristics(filePath, content = '', options = {}) {
   const issues = [];
   /** @param {string} ruleId @param {string} [detail] */
   const pushIssue = (ruleId, detail) => {
+    if (!isRuleActive(ruleId, policy, 'kiss')) return;
     const rule = KISS_RULES.find(r => r.id === ruleId);
     if (!rule) return;
     issues.push({
@@ -386,6 +397,13 @@ export function evaluateKissHeuristics(filePath, content = '', options = {}) {
   return issues;
 }
 
+/** @param {string} code @returns {string} */
+function stripJsCommentsOnly(code) {
+  return String(code)
+    .replace(/^\s*\/\/.*$/gm, '')
+    .replace(/\/\*[\s\S]*?\*\//g, '');
+}
+
 /**
  * Resolves the scannable text for a rule, or null if the rule does not apply to filePath.
  * @param {string} ruleId
@@ -393,7 +411,10 @@ export function evaluateKissHeuristics(filePath, content = '', options = {}) {
  * @returns {string | null}
  */
 function resolvePolicyTarget(ruleId, ctx) {
-  if (ruleId === 'NO_TAILWIND_IMPORT') return ctx.allowTailwind ? null : ctx.content;
+  if (ruleId === 'NO_TAILWIND_IMPORT') {
+    if (ctx.allowTailwind || TEST_FILE_EXEMPT_REGEX.test(ctx.normalizedPath)) return null;
+    return stripJsCommentsOnly(ctx.content);
+  }
   if (ruleId === 'NO_RAW_CONSOLE_LOG_PRODUCTION') return ctx.isCliEntrypoint ? null : ctx.stripped;
   if (ruleId === 'NO_CLIENT_SECRET_ENV') {
     const isEnv = ENV_FILE_REGEX.test(path.basename(ctx.normalizedPath));
@@ -487,9 +508,11 @@ function checkE2eArbitrarySleep(filePath, content) {
 export function checkFilePolicy(filePath, content, options = {}) {
   /** @type {PolicyIssue[]} */
   const issues = [];
-  const policy = loadEffectivePolicy(process.cwd(), {
+  const policy = loadEffectivePolicy(options.rootDir || process.cwd(), {
     allowTailwind: options.allowTailwind,
-    rigidity: options.rigidity
+    rigidity: options.rigidity,
+    rulePacks: options.rulePacks,
+    disabledRules: options.disabledRules
   });
   const allowTailwind = policy.allowTailwind;
   const rigidity = policy.rigidity;
@@ -499,6 +522,7 @@ export function checkFilePolicy(filePath, content, options = {}) {
   const ctx = { normalizedPath, content, stripped, allowTailwind, isCliEntrypoint };
 
   for (const rule of POLICY_RULES) {
+    if (!isRuleActive(rule.id, policy, rule.pack || 'core')) continue;
     const targetText = resolvePolicyTarget(rule.id, ctx);
     if (targetText === null || !rule.regex.test(targetText)) {
       continue;
@@ -513,12 +537,18 @@ export function checkFilePolicy(filePath, content, options = {}) {
   }
 
   if (options.enableKiss !== false) {
-    issues.push(...evaluateKissHeuristics(filePath, content, options));
+    issues.push(...evaluateKissHeuristics(filePath, content, { ...options, policy }));
   }
 
-  issues.push(...checkSpanishMarkdownAccents(normalizedPath, content));
-  issues.push(...checkUnsafeTypographicChars(normalizedPath, content));
-  issues.push(...checkE2eArbitrarySleep(normalizedPath, content));
+  if (isRuleActive('QA_SPANISH_ACCENTS_STRIPPED', policy, 'core')) {
+    issues.push(...checkSpanishMarkdownAccents(normalizedPath, content));
+  }
+  if (isRuleActive('QA_UNSAFE_TYPOGRAPHIC_CHARS', policy, 'core')) {
+    issues.push(...checkUnsafeTypographicChars(normalizedPath, content));
+  }
+  if (isRuleActive('QA_E2E_ARBITRARY_SLEEP', policy, 'core')) {
+    issues.push(...checkE2eArbitrarySleep(normalizedPath, content));
+  }
 
   return issues;
 }
@@ -690,7 +720,7 @@ if (isDirectExecution(import.meta.url)) {
         const content = fs.readFileSync(file, 'utf-8');
         const issues = checkFilePolicy(file, content);
         totalIssues = totalIssues.concat(issues);
-      } catch {}
+      } catch { /* fallback: unreadable file skipped */ }
     }
 
     if (totalIssues.length > 0) {
