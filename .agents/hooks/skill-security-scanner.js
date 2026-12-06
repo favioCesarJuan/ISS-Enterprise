@@ -173,7 +173,7 @@ export function verifySkillIntegrity(targetPath, options = {}) {
           engine: 'NVIDIA SkillSpector',
           findings: parsed.findings || []
         };
-      } catch {}
+      } catch { /* fallback: invalid skillspector JSON output triggers built-in scanner */ }
     }
   }
 

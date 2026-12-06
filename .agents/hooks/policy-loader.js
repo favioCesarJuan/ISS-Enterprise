@@ -120,16 +120,132 @@ function parseBoolFlag(val) {
   return null;
 }
 
+export const DEFAULT_RULE_PACKS = ['core', 'security', 'kiss', 'legal', 'appstore', 'ui-slop'];
+
+const SHELL_HOOK_TOOLS = new Set([
+  'run_command', 'bash', 'execute_command', 'shell', 'run_shell_command',
+  'powershell', 'execute_bash', 'run_terminal_command', 'execute',
+  'launch-process', 'execute_pwsh', 'execute_cmd'
+]);
+
+const WRITE_HOOK_TOOLS = new Set([
+  'write_to_file', 'replace_file_content', 'multi_replace_file_content',
+  'write_file', 'edit_file', 'patch_file', 'write', 'edit', 'multiedit', 'notebookedit'
+]);
+
+/** @param {unknown} val @returns {string[] | null} */
+function parseCsvList(val) {
+  if (Array.isArray(val)) {
+    const cleaned = val.map(v => String(v || '').trim()).filter(Boolean);
+    return cleaned.length > 0 ? cleaned : null;
+  }
+  if (typeof val !== 'string' || !val.trim()) return null;
+  const cleaned = val.split(',').map(v => v.trim()).filter(Boolean);
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+/**
+ * Normalizes both Antigravity (`{ tool, args }`) and Claude Code
+ * (`{ hook_event_name, tool_name, tool_input }`) payloads into one uniform shape.
+ * @param {Record<string, any>} [rawPayload]
+ * @returns {{
+ *   kind: 'shell' | 'write' | 'other',
+ *   toolName: string,
+ *   command: string,
+ *   targetPath: string,
+ *   args: Record<string, any>,
+ *   cwd: string,
+ *   isClaudeCode: boolean,
+ *   raw: Record<string, any>
+ * }}
+ */
+export function normalizeHookPayload(rawPayload = {}) {
+  const raw = rawPayload && typeof rawPayload === 'object' ? rawPayload : {};
+  const isClaudeCode = Boolean('tool_name' in raw || 'tool_input' in raw || 'hook_event_name' in raw);
+  const toolName = String(raw.tool || raw.tool_name || '');
+  const toolLower = toolName.trim().toLowerCase();
+  const input = raw.args && typeof raw.args === 'object'
+    ? raw.args
+    : (raw.tool_input && typeof raw.tool_input === 'object' ? raw.tool_input : {});
+
+  const command = String(input.CommandLine || input.command || input.cmd || '');
+  const targetPath = String(
+    input.TargetFile || input.target_file || input.Path || input.path ||
+    input.file_path || input.file || input.notebook_path || ''
+  );
+
+  /** @type {'shell' | 'write' | 'other'} */
+  let kind = 'other';
+  if (SHELL_HOOK_TOOLS.has(toolLower)) kind = 'shell';
+  else if (WRITE_HOOK_TOOLS.has(toolLower)) kind = 'write';
+
+  return {
+    kind,
+    toolName,
+    command,
+    targetPath,
+    args: input,
+    cwd: typeof raw.cwd === 'string' && raw.cwd.trim() ? raw.cwd : process.cwd(),
+    isClaudeCode,
+    raw
+  };
+}
+
+/**
+ * Formats a hook verdict cleanly for both Antigravity (`continue`/`reason`) and
+ * Claude Code `PreToolUse` (`hookSpecificOutput.permissionDecision: 'deny'`).
+ * @param {{ allowed?: boolean, reason?: string, warning?: string }} [verdict]
+ * @returns {{ json: string, exitCode: number, stderr: string }}
+ */
+export function formatHookOutput(verdict = {}) {
+  if (verdict.allowed === false) {
+    const reason = String(verdict.reason || 'Blocked by ISS governance guardrail.');
+    const body = {
+      continue: false,
+      reason,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: reason
+      }
+    };
+    return { json: JSON.stringify(body), exitCode: 2, stderr: reason };
+  }
+
+  const out = verdict.warning
+    ? { continue: true, warning: verdict.warning, systemMessage: verdict.warning }
+    : { continue: true };
+  return { json: JSON.stringify(out), exitCode: 0, stderr: '' };
+}
+
+/**
+ * Checks whether a governance rule should execute under resolved policy settings.
+ * @param {string} ruleId
+ * @param {{ rulePacks?: string[], disabledRules?: string[] } | null | undefined} policy
+ * @param {string} [requiredPack]
+ * @returns {boolean}
+ */
+export function isRuleActive(ruleId, policy, requiredPack = 'core') {
+  if (!policy) return true;
+  if (Array.isArray(policy.rulePacks) && requiredPack && !policy.rulePacks.includes(requiredPack)) {
+    return false;
+  }
+  const disabled = Array.isArray(policy.disabledRules) ? policy.disabledRules : [];
+  return !disabled.includes(ruleId);
+}
+
 /**
  * Resolves effective governance policy with deterministic precedence:
  * overrides > process.env > governance.manifest.json > project-context.json > .agents/.env > defaults.
  * @param {string} [rootDir]
- * @param {{ rigidity?: string, allowTailwind?: boolean, theme?: string, autoUpdate?: boolean }} [overrides]
+ * @param {{ rigidity?: string, allowTailwind?: boolean, theme?: string, autoUpdate?: boolean, rulePacks?: string[], disabledRules?: string[] }} [overrides]
  * @returns {{
  *   rigidity: 'standard' | 'strict' | 'fast-track',
  *   allowTailwind: boolean,
  *   theme: string,
  *   autoUpdate: boolean,
+ *   rulePacks: string[],
+ *   disabledRules: string[],
  *   source: string
  * }}
  */
@@ -182,7 +298,29 @@ export function loadEffectivePolicy(rootDir = process.cwd(), overrides = {}) {
     parseBoolFlag(dotEnv.AUTO_UPDATE) ??
     true;
 
-  return { rigidity, allowTailwind, theme: theme.toLowerCase(), autoUpdate, source };
+  const rulePacks =
+    (Array.isArray(overrides.rulePacks) ? overrides.rulePacks : null) ??
+    parseCsvList(process.env.ISS_RULE_PACKS) ??
+    parseCsvList(manifest?.governance?.rulePacks) ??
+    parseCsvList(dotEnv.ISS_RULE_PACKS) ??
+    [...DEFAULT_RULE_PACKS];
+
+  const disabledRules =
+    (Array.isArray(overrides.disabledRules) ? overrides.disabledRules : null) ??
+    parseCsvList(process.env.DISABLED_RULES) ??
+    parseCsvList(manifest?.governance?.disabledRules) ??
+    parseCsvList(dotEnv.DISABLED_RULES) ??
+    [];
+
+  return {
+    rigidity,
+    allowTailwind,
+    theme: theme.toLowerCase(),
+    autoUpdate,
+    rulePacks,
+    disabledRules,
+    source
+  };
 }
 
 /**

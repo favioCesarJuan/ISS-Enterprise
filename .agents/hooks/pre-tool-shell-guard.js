@@ -12,7 +12,7 @@
 import path from 'node:path';
 import process from 'node:process';
 import { getHookLabel } from './theme-loader.js';
-import { isDirectExecution, loadEffectivePolicy } from './policy-loader.js';
+import { isDirectExecution, loadEffectivePolicy, normalizeHookPayload, formatHookOutput } from './policy-loader.js';
 
 const guardLabel = () => getHookLabel('guard');
 const simLabel = () => getHookLabel('sim');
@@ -44,17 +44,6 @@ const PROTECTED_PATHS = [
   /\.env\.production(\.local)?$/
 ];
 
-const WRITE_TOOLS = new Set([
-  'write_to_file',
-  'replace_file_content',
-  'multi_replace_file_content',
-  'write_file',
-  'edit_file',
-  'patch_file'
-]);
-
-const SHELL_TOOLS = new Set(['run_command', 'bash', 'execute_command']);
-
 /**
  * Normalizes a target path to catch traversal tricks (/tmp/../etc/shadow, ../../etc/passwd).
  */
@@ -85,16 +74,18 @@ function normalizeTargetPath(target = '') {
 
 /**
  * Validates a tool invocation payload.
- * @param {SecurityPayload} [payload]
- * @param {SecurityOptions} [options]
- * @returns {SecurityVerdict}
+/**
+ * Evaluates a pre-tool payload from Antigravity or Claude Code (`PreToolUse`).
+ * @param {Record<string, any>} [payload]
+ * @param {{ rigidity?: string }} [options]
+ * @returns {{ allowed: boolean, reason?: string, warning?: string }}
  */
 export function evaluateSecurity(payload = {}, options = {}) {
-  const { tool = '', args = {} } = payload;
-  const policy = loadEffectivePolicy(process.cwd(), { rigidity: options.rigidity });
+  const norm = normalizeHookPayload(payload);
+  const policy = loadEffectivePolicy(norm.cwd || process.cwd(), { rigidity: options.rigidity });
   const rigidity = policy.rigidity;
 
-  /** @param {string} reason @returns {SecurityVerdict} */
+  /** @param {string} reason */
   const blockOrWarn = (reason) => {
     if (rigidity === 'fast-track') {
       return { allowed: true, warning: reason };
@@ -102,9 +93,9 @@ export function evaluateSecurity(payload = {}, options = {}) {
     return { allowed: false, reason };
   };
 
-  // 1. Inspect shell execution commands
-  if (SHELL_TOOLS.has(tool)) {
-    const cmd = args.CommandLine || args.command || args.cmd || '';
+  // 1. Inspect shell execution commands across Antigravity & Claude Code schemas
+  if (norm.kind === 'shell') {
+    const cmd = norm.command;
     const patterns = rigidity === 'strict'
       ? [...PROHIBITED_SHELL_PATTERNS, ...STRICT_SHELL_PATTERNS]
       : PROHIBITED_SHELL_PATTERNS;
@@ -119,8 +110,8 @@ export function evaluateSecurity(payload = {}, options = {}) {
   }
 
   // 2. Inspect filesystem writes across all edit/write tool variants
-  if (WRITE_TOOLS.has(tool)) {
-    const target = args.TargetFile || args.Path || args.path || args.file || args.target_file || '';
+  if (norm.kind === 'write') {
+    const target = norm.targetPath;
     const normalized = normalizeTargetPath(target);
 
     for (const pathPattern of PROTECTED_PATHS) {
@@ -198,22 +189,17 @@ if (isDirectExecution(import.meta.url)) {
       try {
         const payload = inputData.trim() ? JSON.parse(inputData) : {};
         const verdict = evaluateSecurity(payload);
-
-        if (!verdict.allowed) {
-          console.error(verdict.reason);
-          console.log(JSON.stringify({ continue: false, reason: verdict.reason }));
-          process.exit(1);
-        } else {
-          const out = verdict.warning ? { continue: true, warning: verdict.warning } : { continue: true };
-          console.log(JSON.stringify(out));
-          process.exit(0);
-        }
+        const out = formatHookOutput(verdict);
+        if (out.stderr) console.error(out.stderr);
+        console.log(out.json);
+        process.exit(out.exitCode);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         const reason = `${guardLabel()}: Invalid hook payload JSON (fail-closed): ${message}`;
-        console.error(reason);
-        console.log(JSON.stringify({ continue: false, reason }));
-        process.exit(1);
+        const out = formatHookOutput({ allowed: false, reason });
+        console.error(out.stderr);
+        console.log(out.json);
+        process.exit(out.exitCode);
       }
     });
   }

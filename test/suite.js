@@ -41,6 +41,7 @@ import { registerSecurityAdversarialTests } from './security-adversarial.test.js
 import { registerDoctorMaturityTests } from './doctor-maturity.test.js';
 import { registerDetectorMonorepoTests } from './detector-monorepo-confidence.test.js';
 import { registerUpgradeMigrationTests } from './upgrade-migration.test.js';
+import { registerInteroperabilityAndPacksTests } from './interoperability-and-packs.test.js';
 
 const PASS = '  \x1b[32m✔\x1b[0m';
 const FAIL = '  \x1b[31m✖\x1b[0m';
@@ -59,6 +60,24 @@ function runTest(name, fn) {
   totalTests++;
   try {
     fn();
+    console.log(`${PASS} ${name}`);
+    passedTests++;
+  } catch (err) {
+    console.error(`${FAIL} ${name}`);
+    const errMsg = err instanceof Error ? err.message : String(err);
+    console.error(`     \x1b[31m${errMsg}\x1b[0m`);
+    if (process.env.DEBUG && err instanceof Error) console.error(err.stack);
+  }
+}
+
+/**
+ * @param {string} name
+ * @param {() => Promise<void>} fn
+ */
+async function runAsyncTest(name, fn) {
+  totalTests++;
+  try {
+    await fn();
     console.log(`${PASS} ${name}`);
     passedTests++;
   } catch (err) {
@@ -1402,6 +1421,7 @@ registerSecurityAdversarialTests(runTest);
 registerDoctorMaturityTests(runTest);
 registerDetectorMonorepoTests(runTest);
 registerUpgradeMigrationTests(runTest);
+await registerInteroperabilityAndPacksTests(runTest, runAsyncTest);
 
 console.log('----------------------------------------------------');
 console.log(`\x1b[1mRESULTS: ${passedTests}/${totalTests} Tests Passed.\x1b[0m\n`);

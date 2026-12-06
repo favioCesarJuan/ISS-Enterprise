@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { getHookLabel } from './theme-loader.js';
-import { isDirectExecution } from './policy-loader.js';
+import { isDirectExecution, loadEffectivePolicy, isRuleActive } from './policy-loader.js';
 
 const legalLabel = () => getHookLabel('legal');
 const simLabel = () => getHookLabel('sim');
@@ -20,7 +20,7 @@ const simLabel = () => getHookLabel('sim');
 /**
  * @typedef {{ id: string, name: string, category: string, message: string, severity: string }} LegalRule
  * @typedef {{ ruleId: string, ruleName: string, category: string, message: string, severity: string, file: string }} LegalViolation
- * @typedef {{ allowExternalFonts?: boolean, rigidity?: string }} LegalCheckOptions
+ * @typedef {{ allowExternalFonts?: boolean, rigidity?: string, rootDir?: string, rulePacks?: string[], disabledRules?: string[] }} LegalCheckOptions
  * @typedef {{ targetDir: string, appSurfaceDetected: boolean, filesScanned: number, ok: boolean, issues: LegalViolation[], passed: string[], warnings: string[], failures: string[] }} LegalAuditReport
  */
 
@@ -142,13 +142,19 @@ export function checkFileLegalCompliance(filePath, content, options = {}) {
   const ext = path.extname(String(filePath || '')).toLowerCase();
   if (!ext || !SCANNABLE_EXTENSIONS.has(ext)) return [];
 
+  const policy = loadEffectivePolicy(options.rootDir || process.cwd(), {
+    rigidity: options.rigidity,
+    rulePacks: options.rulePacks,
+    disabledRules: options.disabledRules
+  });
   const allowExternalFonts = options.allowExternalFonts ?? (process.env.ALLOW_EXTERNAL_FONTS === 'true');
-  const rigidity = String(options.rigidity || process.env.SHIELD_RIGIDITY || 'standard').toLowerCase();
+  const rigidity = policy.rigidity;
   const stripped = stripCommentsKeepStrings(content);
   /** @type {LegalViolation[]} */
   const issues = [];
   /** @param {string} ruleId */
   const pushRule = (ruleId) => {
+    if (!isRuleActive(ruleId, policy, 'legal')) return;
     const v = createViolation(ruleId, filePath, rigidity);
     if (v) issues.push(v);
   };

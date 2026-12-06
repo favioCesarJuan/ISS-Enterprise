@@ -14,7 +14,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { execFileSync } from 'node:child_process';
 import { getHookLabel } from './theme-loader.js';
-import { isDirectExecution, loadEffectivePolicy } from './policy-loader.js';
+import { isDirectExecution, loadEffectivePolicy, normalizeHookPayload, formatHookOutput } from './policy-loader.js';
 
 const commitLabel = () => getHookLabel('commit');
 const simLabel = () => getHookLabel('sim');
@@ -47,7 +47,6 @@ const AUTO_BYPASS_REGEX = /^(?:Merge\b|Revert\s+"|(?:fixup|squash|amend)!\s+)/;
 const SCISSORS_REGEX = /^#\s*-+\s*>8\s*-+\s*$/;
 const STYLE_CSS_SMELL_REGEX = /\b(?:css|tailwind|color|colores|layout|margin|padding|font|theme|button|ui|ux|estilos?)\b/i;
 const MIXED_CONCERN_REGEX = /\b(?:and|y|\+|&)\s+(?:feat|fix|refactor|perf|test|docs|style|build|ci|chore|corregir|arreglar|refactorizar)\b/i;
-const SHELL_TOOLS = new Set(['run_command', 'bash', 'execute_command']);
 const GIT_COMMIT_MSG_FLAG_REGEX = /(?:^|\s)(?:-[a-zA-Z]*m|--message(?:=|\s+))\s*(?:"([^"]*)"|'([^']*)')/g;
 
 /** @param {string} [rawMessage] @returns {{ header: string, body: string }} */
@@ -145,13 +144,14 @@ function buildValidationResult(state) {
 }
 
 /**
- * Evaluates shell tool invocations containing `git commit -m`.
- * @param {{ tool?: string, args?: Record<string, any> }} [payload]
+ * Evaluates shell tool invocations containing `git commit -m` (Antigravity & Claude Code).
+ * @param {Record<string, any>} [payload]
  * @param {{ rigidity?: string }} [options]
  */
 export function evaluateCommitShellCommand(payload = {}, options = {}) {
-  if (!SHELL_TOOLS.has(payload.tool || '')) return { allowed: true };
-  const cmd = String(payload.args?.CommandLine || payload.args?.command || payload.args?.cmd || '');
+  const norm = normalizeHookPayload(payload);
+  if (norm.kind !== 'shell') return { allowed: true };
+  const cmd = norm.command;
   if (!/\bgit\s+commit\b/.test(cmd)) return { allowed: true };
 
   /** @type {string[]} */
@@ -294,19 +294,17 @@ function handleCliExecution() {
     try {
       const payload = inputData.trim() ? JSON.parse(inputData) : {};
       const res = evaluateCommitShellCommand(payload);
-      if (!res.allowed) {
-        console.error(res.reason);
-        console.log(JSON.stringify({ continue: false, reason: res.reason }));
-        process.exit(1);
-      }
-      console.log(JSON.stringify(res.warning ? { continue: true, warning: res.warning } : { continue: true }));
-      process.exit(0);
+      const out = formatHookOutput(res);
+      if (out.stderr) console.error(out.stderr);
+      console.log(out.json);
+      process.exit(out.exitCode);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const reason = `${commitLabel()}: Invalid hook payload JSON (fail-closed): ${message}`;
-      console.error(reason);
-      console.log(JSON.stringify({ continue: false, reason }));
-      process.exit(1);
+      const out = formatHookOutput({ allowed: false, reason });
+      console.error(out.stderr);
+      console.log(out.json);
+      process.exit(out.exitCode);
     }
   });
 }

@@ -7,7 +7,7 @@ import process from 'node:process';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { getHookLabel } from './theme-loader.js';
 import { verifySkillIntegrity } from './skill-security-scanner.js';
-import { isDirectExecution } from './policy-loader.js';
+import { isDirectExecution, normalizeHookPayload, formatHookOutput, loadEffectivePolicy, isRuleActive } from './policy-loader.js';
 
 const storeLabel = () => getHookLabel('appstore');
 const simLabel = () => getHookLabel('sim');
@@ -26,8 +26,6 @@ export const APP_STORE_RULES = [
   { id: 'APPSTORE_MOBILE_SENSITIVE_STORAGE', name: 'Unencrypted Mobile Sensitive Storage', platform: 'both', guideline: 'Mobile Privacy & Data Safety', severity: 'HIGH', message: 'Sensitive tokens or PII/health keys written to plain AsyncStorage/localStorage.', fix: 'Use SecureStore/Keychain or encrypted SQLite for tokens and sensitive personal/health data.' },
   { id: 'APPSTORE_READINESS_UNATTESTED', name: 'Manual Readiness Checks Unattested', platform: 'both', guideline: 'Static Scan Boundary', severity: 'WARNING', message: 'No .app-review-readiness.json found; static scan cannot prove demo account, live backend, or screenshots.', fix: 'Run `stng app-store --init-readiness` (or `iss app-store --init-readiness`) and record manual checks.' }
 ];
-
-const SHELL_TOOLS = new Set(['run_command', 'bash', 'execute_command', 'shell', 'run_shell_command', 'powershell', 'execute_bash', 'run_terminal_command', 'execute', 'launch-process', 'execute_pwsh', 'execute_cmd']);
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.expo', '.turbo', 'target', 'Pods', 'DerivedData', '__pycache__', '.agents']);
 const CODE_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.dart', '.swift', '.kt', '.java', '.m', '.json']);
 const REQUIRED_REASON_DEPS = ['expo-secure-store', 'expo-sqlite', 'expo-localization', 'expo-file-system', '@react-native-async-storage/async-storage', 'react-native-device-info'];
@@ -314,13 +312,14 @@ export function initReadinessTemplate(targetDir = process.cwd(), options = {}) {
   fs.writeFileSync(outPath, JSON.stringify({ schemaVersion: 1, notes: 'Set status to "pass", "fail", or "n/a" after manual check.', checks }, null, 2) + '\n', 'utf-8');
   return { created: true, path: outPath };
 }
-/** @param {{ tool?: string, tool_name?: string, tool_input?: Record<string, any>, args?: Record<string, any>, cwd?: string }} [payload] @param {{ rootDir?: string, env?: Record<string, string | undefined> }} [options] */
+/** @param {Record<string, any>} [payload] @param {{ rootDir?: string, env?: Record<string, string | undefined> }} [options] */
 export function evaluateAppStoreSubmitCommand(payload = {}, options = {}) {
-  const toolName = String(payload.tool || payload.tool_name || '').toLowerCase();
-  if (!SHELL_TOOLS.has(toolName)) return { allowed: true };
-  const cmd = String(payload.args?.CommandLine || payload.args?.command || payload.args?.cmd || payload.tool_input?.command || '');
+  const norm = normalizeHookPayload(payload);
+  if (norm.kind !== 'shell') return { allowed: true };
+  const cmd = norm.command;
   if (!cmd.trim() || !cmd.split(/&&|\|\||;|\n/).some(s => { const t = s.trim(); return t && !PKG_INSTALL_SEG_REGEX.test(t) && SUBMIT_CMD_REGEX.test(t); })) return { allowed: true };
-  const rootDir = options.rootDir || payload.cwd || process.cwd();
+  const rootDir = options.rootDir || norm.cwd || process.cwd();
+  if (!isRuleActive('APPSTORE_SUBMIT_GUARD', loadEffectivePolicy(rootDir), 'appstore')) return { allowed: true };
   if (!hasMobileAppSurface(rootDir)) return { allowed: true };
   if ((options.env || process.env).APP_STORE_GUARD_OK === '1') return { allowed: true, warning: `${storeLabel()}: Override APP_STORE_GUARD_OK=1 active for submit command.` };
   const report = auditAppStoreCompliance(rootDir);
@@ -378,7 +377,10 @@ async function runCli() {
     try {
       const raw = fs.readFileSync(0, 'utf-8').trim();
       const verdict = raw.startsWith('{') ? evaluateAppStoreSubmitCommand(JSON.parse(raw)) : { allowed: true };
-      if (!verdict.allowed) { console.error(verdict.reason); process.exit(2); }
+      const out = formatHookOutput(verdict);
+      if (out.stderr) console.error(out.stderr);
+      console.log(out.json);
+      process.exit(out.exitCode);
     } catch { /* fallback: invalid stdin JSON treated as non-blocking */ }
     process.exit(0);
   }
