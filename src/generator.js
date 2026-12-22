@@ -111,13 +111,14 @@ function emitFrameworkLock(writeFile, cliRoot) {
 /** @param {WriteFileFn} writeFile @param {string} cliRoot @param {import('../types/index.d.ts').ProjectContext} ctx */
 function emitHooksAndRules(writeFile, cliRoot, ctx) {
   const hasUi = Boolean(ctx.hasMobileApp || /portal|extension|monorepo|mobile|astro|next|react|vue|svelte|web|ui|frontend/i.test(ctx.archetype || ''));
+  const hasWebCss = Boolean(!ctx.isHeadless && /portal|extension|monorepo|astro|next|react|vue|svelte|web|ui|frontend/i.test(ctx.archetype || ''));
   const srcHooksJson = path.join(cliRoot, '.agents', 'hooks.json');
   if (fs.existsSync(srcHooksJson)) {
     const parsedHooks = JSON.parse(fs.readFileSync(srcHooksJson, 'utf-8'));
     parsedHooks.theme = ctx.theme;
     parsedHooks.contractVersion = parsedHooks.contractVersion || STNG_CONTRACT_VERSION;
     if (Array.isArray(parsedHooks.hooks)) {
-      parsedHooks.hooks = parsedHooks.hooks.filter((/** @type {{ when?: string }} */ h) => (h.when !== 'mobile' || ctx.hasMobileApp) && (h.when !== 'ui' || hasUi));
+      parsedHooks.hooks = parsedHooks.hooks.filter((/** @type {{ when?: string }} */ h) => (h.when !== 'mobile' || ctx.hasMobileApp) && (h.when !== 'ui' || hasUi) && (h.when !== 'web-css' || hasWebCss));
     }
     writeFile('.agents/hooks.json', JSON.stringify(parsedHooks, null, 2));
   } else {
@@ -130,6 +131,7 @@ function emitHooksAndRules(writeFile, cliRoot, ctx) {
       ...(hasUi ? [{ event: 'preToolUse', name: 'pre-commit-style-guard', path: './.agents/hooks/pre-commit-style-guard.js', timeout: 8000, when: 'ui' }] : []),
       { event: 'postInvocation', name: 'post-edit-policy-check', path: './.agents/hooks/post-edit-policy-check.js', timeout: 8000 },
       { event: 'postInvocation', name: 'post-edit-legal-check', path: './.agents/hooks/post-edit-legal-check.js', timeout: 8000 },
+      ...(hasWebCss ? [{ event: 'postInvocation', name: 'post-edit-css-support', path: './.agents/hooks/post-edit-css-support.js', timeout: 8000, when: 'web-css' }] : []),
       { event: 'postInvocation', name: 'audit-log-writer', path: './.agents/hooks/audit-log-writer.js', timeout: 2000 },
       { event: 'preSkillInvocation', name: 'skill-security-scanner', path: './.agents/hooks/skill-security-scanner.js', timeout: 5000 }
     ];
@@ -142,6 +144,7 @@ function emitHooksAndRules(writeFile, cliRoot, ctx) {
   if (ctx.isMonorepo) canonicalHooks.push('monorepo-cascade-scope.js');
   if (ctx.hasMobileApp) canonicalHooks.push('app-store-compliance-guard.js');
   if (hasUi) canonicalHooks.push('pre-commit-style-guard.js');
+  if (hasWebCss) canonicalHooks.push('post-edit-css-support.js');
   /** @type {Record<string, string>} */
   const hookChecksums = {};
   for (const hookFile of canonicalHooks) {

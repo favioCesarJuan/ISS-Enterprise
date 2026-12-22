@@ -18,6 +18,20 @@ export const MOBILE_ONLY_HOOKS = new Set(['app-store-compliance-guard.js']);
 export const MOBILE_ONLY_RULES = new Set(['app-store-compliance-protocol.md']);
 export const MOBILE_ONLY_SKILLS = new Set(['app-store-compliance']);
 export const UI_ONLY_HOOKS = new Set(['pre-commit-style-guard.js']);
+export const WEB_CSS_ONLY_HOOKS = new Set(['post-edit-css-support.js']);
+export const WEB_CSS_ONLY_SKILLS = new Set(['css-crossbrowser-caniuse']);
+
+const WEB_CSS_EXT_RE = /\.(?:css|scss|sass|less|astro|vue|svelte)$/i;
+const WEB_CSS_SKIP = new Set(['node_modules', '.git', 'dist', 'build', '.next', '.astro', '.expo', 'coverage', '.agents', '.audit-runs', '.studio-runs', 'audits', '.turbo', '.vercel', 'android', 'ios']);
+/** @param {string} [rootDir] @returns {boolean} */
+export function hasWebCssSurface(rootDir = process.cwd()) {
+  /** @param {string} d @param {number} depth @returns {boolean} */
+  function walk(d, depth) {
+    if (depth > 5) return false;
+    try { return fs.readdirSync(d, { withFileTypes: true }).some(e => !WEB_CSS_SKIP.has(e.name) && !e.name.startsWith('.agents.backup') && (e.isDirectory() ? !(e.name === 'mobile' && path.basename(d) === 'apps') && walk(path.join(d, e.name), depth + 1) : WEB_CSS_EXT_RE.test(e.name))); } catch { /* fallback: unreadable dir */ return false; }
+  }
+  return walk(path.resolve(rootDir), 0);
+}
 const updaterLabel = () => getHookLabel('updater');
 const simLabel = () => getHookLabel('sim');
 
@@ -131,7 +145,7 @@ export function resolveUpdateSource(targetDir, lockInfo = {}, options = {}) {
  * Smart-merges canonical hooks from upstream hooks.json into target hooks.json.
  * @param {string} srcHooksPath
  * @param {string} destHooksPath
- * @param {{ targetDir?: string, isMobile?: boolean, hasUi?: boolean }} [options]
+ * @param {{ targetDir?: string, isMobile?: boolean, hasUi?: boolean, hasWebCss?: boolean }} [options]
  * @returns {boolean}
  */
 export function mergeHooksJson(srcHooksPath, destHooksPath, options = {}) {
@@ -140,7 +154,8 @@ export function mergeHooksJson(srcHooksPath, destHooksPath, options = {}) {
   const targetDir = options.targetDir || path.dirname(path.dirname(path.resolve(destHooksPath)));
   const isMobile = typeof options.isMobile === 'boolean' ? options.isMobile : hasMobileAppSurface(targetDir);
   const hasUi = typeof options.hasUi === 'boolean' ? options.hasUi : hasUiSurface(targetDir);
-  const canonicalHooks = src.hooks.filter((/** @type {any} */ h) => h && (h.when !== 'mobile' || isMobile) && (h.when !== 'ui' || hasUi));
+  const hasWebCss = typeof options.hasWebCss === 'boolean' ? options.hasWebCss : hasWebCssSurface(targetDir);
+  const canonicalHooks = src.hooks.filter((/** @type {any} */ h) => h && (h.when !== 'mobile' || isMobile) && (h.when !== 'ui' || hasUi) && (h.when !== 'web-css' || hasWebCss));
   if (!fs.existsSync(destHooksPath)) {
     fs.mkdirSync(path.dirname(destHooksPath), { recursive: true });
     fs.writeFileSync(destHooksPath, JSON.stringify({ ...src, hooks: canonicalHooks }, null, 2) + '\n', 'utf-8');
@@ -221,8 +236,9 @@ function findMissingCanonicalHooks(root, quarantineDir) {
   if (!srcHooks || !Array.isArray(srcHooks.hooks)) return [];
   const isMobile = hasMobileAppSurface(root);
   const hasUi = hasUiSurface(root);
+  const hasWebCss = hasWebCssSurface(root);
   return srcHooks.hooks
-    .filter((/** @type {any} */ h) => h && h.path && (h.when !== 'mobile' || isMobile) && (h.when !== 'ui' || hasUi))
+    .filter((/** @type {any} */ h) => h && h.path && (h.when !== 'mobile' || isMobile) && (h.when !== 'ui' || hasUi) && (h.when !== 'web-css' || hasWebCss))
     .map((/** @type {any} */ h) => path.basename(String(h.path)))
     .filter((/** @type {string} */ base) => !fs.existsSync(path.join(root, '.agents', 'hooks', base)));
 }
@@ -242,20 +258,21 @@ function applyQuarantinedUpdate(root, quarantineDir, meta) {
   const backupDir = path.join(root, `.agents.backup.${Date.now()}`);
   const isMobile = hasMobileAppSurface(root);
   const hasUi = hasUiSurface(root);
+  const hasWebCss = hasWebCssSurface(root);
   if (fs.existsSync(localAgents)) fs.cpSync(localAgents, backupDir, { recursive: true });
   for (const comp of ['hooks', 'rules', 'roles', 'git-hooks']) {
     const src = path.join(quarantineDir, '.agents', comp);
-    if (fs.existsSync(src)) fs.cpSync(src, path.join(localAgents, comp), { recursive: true, filter: s => !(comp === 'hooks' && !isMobile && MOBILE_ONLY_HOOKS.has(path.basename(s))) && !(comp === 'hooks' && !hasUi && UI_ONLY_HOOKS.has(path.basename(s))) && !(comp === 'rules' && !isMobile && MOBILE_ONLY_RULES.has(path.basename(s))) });
+    if (fs.existsSync(src)) fs.cpSync(src, path.join(localAgents, comp), { recursive: true, filter: s => !(comp === 'hooks' && !isMobile && MOBILE_ONLY_HOOKS.has(path.basename(s))) && !(comp === 'hooks' && !hasUi && UI_ONLY_HOOKS.has(path.basename(s))) && !(comp === 'hooks' && !hasWebCss && WEB_CSS_ONLY_HOOKS.has(path.basename(s))) && !(comp === 'rules' && !isMobile && MOBILE_ONLY_RULES.has(path.basename(s))) });
   }
   const srcSkills = path.join(quarantineDir, '.agents', 'skills');
   if (fs.existsSync(srcSkills)) {
     fs.mkdirSync(path.join(localAgents, 'skills'), { recursive: true });
     for (const sd of fs.readdirSync(srcSkills)) {
       const srcDir = path.join(srcSkills, sd);
-      if ((isMobile || !MOBILE_ONLY_SKILLS.has(sd)) && fs.statSync(srcDir).isDirectory()) fs.cpSync(srcDir, path.join(localAgents, 'skills', sd), { recursive: true });
+      if ((isMobile || !MOBILE_ONLY_SKILLS.has(sd)) && (hasWebCss || !WEB_CSS_ONLY_SKILLS.has(sd)) && fs.statSync(srcDir).isDirectory()) fs.cpSync(srcDir, path.join(localAgents, 'skills', sd), { recursive: true });
     }
   }
-  mergeHooksJson(path.join(quarantineDir, '.agents', 'hooks.json'), path.join(localAgents, 'hooks.json'), { targetDir: root, isMobile, hasUi });
+  mergeHooksJson(path.join(quarantineDir, '.agents', 'hooks.json'), path.join(localAgents, 'hooks.json'), { targetDir: root, isMobile, hasUi, hasWebCss });
   const lockData = { framework: meta.framework, version: meta.upstreamVersion, source: meta.sourceInfo.isLocal ? meta.sourceInfo.source : undefined, updatedAt: new Date().toISOString(), installedAt: meta.installedAt || new Date().toISOString(), securityAudit: 'PASSED_QUADRUPLE_GATE', autoUpdated: true };
   fs.writeFileSync(path.join(localAgents, 'framework-lock.json'), JSON.stringify(lockData, null, 2) + '\n', 'utf-8');
   const manifestPath = path.join(localAgents, 'governance.manifest.json');
@@ -273,7 +290,7 @@ function applyQuarantinedUpdate(root, quarantineDir, meta) {
     fs.writeFileSync(manifestPath, JSON.stringify(existingManifest, null, 2) + '\n', 'utf-8');
   }
   try {
-    for (const h of ['pre-tool-shell-guard.js', 'post-edit-policy-check.js', 'post-edit-legal-check.js', ...(isMobile ? ['app-store-compliance-guard.js'] : []), ...(hasUi ? ['pre-commit-style-guard.js'] : [])]) {
+    for (const h of ['pre-tool-shell-guard.js', 'post-edit-policy-check.js', 'post-edit-legal-check.js', ...(isMobile ? ['app-store-compliance-guard.js'] : []), ...(hasUi ? ['pre-commit-style-guard.js'] : []), ...(hasWebCss ? ['post-edit-css-support.js'] : [])]) {
       const hp = path.join(localAgents, 'hooks', h);
       if (fs.existsSync(hp)) execFileSync(process.execPath, [hp, '--test'], { stdio: 'ignore' });
     }

@@ -65,6 +65,14 @@
     },
     {
       "event": "postInvocation",
+      "name": "post-edit-css-support",
+      "path": "./.agents/hooks/post-edit-css-support.js",
+      "timeout": 8000,
+      "when": "web-css",
+      "description": "Incrementally audits modified web CSS files against Can I Use + Baseline support with stat/hash state memory and automatic first-run baseline reporting."
+    },
+    {
+      "event": "postInvocation",
       "name": "audit-log-writer",
       "path": "./.agents/hooks/audit-log-writer.js",
       "timeout": 2000,
